@@ -35,6 +35,11 @@ _BUSY_MSG = "Busy — finish the response or interrupt before running that comma
 CONFIRM_SUFFIX = " [y/N]"
 
 
+def _user_event(content: str) -> UserEvent:
+    """A user message as frontends show it: attachments summarised, images listed."""
+    return UserEvent(attach_mod.summarize(content), attach_mod.images_in(content))
+
+
 def _blocked_while_busy(cmd: str, parts: list[str]) -> bool:
     """Commands that would change the turn a worker thread is running."""
     arg = parts[1].strip().lower() if len(parts) > 1 else ""
@@ -94,7 +99,7 @@ def transcript_events(messages: list[dict]) -> list[Any]:
         elif role == "user" and is_note(msg):
             events.append(ChatEvent("system", content))      # what the harness told the model
         elif role == "user":
-            events.append(UserEvent(attach_mod.summarize(content)))
+            events.append(_user_event(content))
         elif role == "assistant":
             if content:
                 events.append(ChatEvent("assistant", content))
@@ -104,7 +109,8 @@ def transcript_events(messages: list[dict]) -> list[Any]:
         elif role == "tool":
             cid = msg.get("tool_call_id") or ""
             name = call_id_to_name.get(cid) or msg.get("name") or ""
-            events.append(ToolResultEvent(name, content))
+            events.append(ToolResultEvent(
+                name, attach_mod.summarize(content) if name == "view_image" else content))
     # A saved session doesn't record when things happened: no time beats the
     # time of loading (EventBus.put would stamp it).
     for ev in events:
@@ -464,7 +470,7 @@ class Controller:
                 self._system("Nothing to retry.")
                 return False
             self.replay_transcript(reset=True, notice="Retrying your last message…")
-            self.bus.put(UserEvent(attach_mod.summarize(content)))
+            self.bus.put(_user_event(content))
             self._run_bg(self.harness.send, content)
             return True
 
@@ -493,7 +499,7 @@ class Controller:
             if text.strip() and (not self.harness.input_history or self.harness.input_history[-1] != text.strip()):
                 self.harness.input_history.append(text.strip())
             self.replay_transcript(reset=True, notice="Edited your last message…")
-            self.bus.put(UserEvent(attach_mod.summarize(full)))
+            self.bus.put(_user_event(full))
             self._run_bg(self.harness.send, full)
             return True
 
@@ -546,14 +552,22 @@ class Controller:
                attachments: list[dict] | None = None) -> SubmitOutcome:
         """Handle one line of user input from a frontend.
 
-        `attachments` ([{name, text}], already converted to text) are appended to a
-        chat message or an answer to the model; they are not valid with /commands."""
+        `attachments` ([{name, text}] already converted to text, or stored images
+        [{name, ref, width, height}]) are appended to a chat message or an answer
+        to the model; they are not valid with /commands.  Files queued with
+        /attach go with the next message too."""
         text = text.strip()
-        attachments = [a for a in (attachments or []) if a.get("text")]
-        if not text and not attachments:
-            return SubmitOutcome()
+        attachments = [a for a in (attachments or []) if a.get("text") or a.get("ref")]
         self._note_activity()
         with self._lock:
+            queued = self.harness.pending_attachments
+            # Not into a y/N answer, which _submit consumes without sending anything.
+            if queued and not text.startswith("/") and self._pending_confirm is None:
+                attachments = queued + attachments
+                self.harness.pending_attachments = []
+                self.harness.emit_status()
+            if not text and not attachments:
+                return SubmitOutcome()
             if attachments and text.startswith("/"):
                 self._system("Attachments can only be sent with a message, not with a /command.")
                 return SubmitOutcome()
@@ -576,7 +590,7 @@ class Controller:
             h.input_history.append(text)  # typed text only — never file contents
         # The model gets the full attachment text; frontends show a 📎 summary.
         full = attach_mod.compose(text, attachments) if attachments else text
-        self.bus.put(UserEvent(attach_mod.summarize(full)))
+        self.bus.put(_user_event(full))
 
         # A pending y/N confirmation consumes this line.
         if self._pending_confirm is not None:

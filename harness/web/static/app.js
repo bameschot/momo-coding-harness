@@ -213,7 +213,7 @@ function stampTime(node, ts) {
 
 function renderKind(ev) {
   switch (ev.type) {
-    case "user": return renderUser(ev.text);
+    case "user": return renderUser(ev.text, ev.images || []);
     case "chat": return renderChat(ev.role, ev.text);
     case "error": return renderChat("system", `ERROR: ${ev.text}`, "error");
     case "think": return renderThink(ev.text);
@@ -253,20 +253,39 @@ function closeGroup() {
   group = null;
 }
 
-function renderUser(text) {
+// A stored image as a thumbnail that opens the full picture.
+function imageThumb(img, cls = "img-thumb") {
+  const a = el("a", cls);
+  a.href = `api/image?ref=${encodeURIComponent(img.ref)}`;
+  a.target = "_blank";
+  a.rel = "noopener";
+  a.title = `${img.name} (${img.width}×${img.height})`;
+  const im = el("img");
+  im.src = a.href;
+  im.alt = img.name;
+  im.loading = "lazy";
+  a.append(im);
+  return a;
+}
+
+function renderUser(text, images = []) {
   const wasAnswer = !!openAsk;
   if (openAsk) { markAnswered(openAsk, text); openAsk = null; }
   const wrap = el("div", "msg user");
   // Answers to questions and /commands can't be retried or edited.
   if (wasAnswer || text.startsWith("/")) wrap.dataset.noActions = "1";
   const bubble = el("div", "bubble");
-  // "📎 name (N chars)" lines are attachment summaries — show them as chips.
+  // "📎 name (N chars)" lines are attachment summaries — show them as chips;
+  // "🖼 name (W×H)" lines are images, in the order of `images`.
+  let img = 0;
   text.split("\n").forEach((line, i) => {
     if (i) bubble.append("\n");
     if (line.startsWith("📎 ")) {
       const chip = el("span", "att-line");
       chip.append(icon("paperclip", "icon sm"), line.slice(3));
       bubble.append(chip);
+    } else if (line.startsWith("🖼 ") && images[img]) {
+      bubble.append(imageThumb(images[img++]));
     } else bubble.append(line);
   });
   wrap.append(bubble);
@@ -645,8 +664,10 @@ function updateConnDot() {
 function applyStatus(s) {
   const planChanged = s.plan_progress !== status.plan_progress;
   const modeChanged = s.mode !== status.mode;
+  const visionChanged = s.vision !== status.vision;
   status = s;
   if (modeChanged) renderWelcome();
+  if (visionChanged && attachments.some((a) => a.ref)) renderChips();   // amber or not
   const modeSel = $("#mode");
   if (modeSel.value !== s.mode) modeSel.value = s.mode;
   const pp = $("#plan-progress");
@@ -1217,6 +1238,9 @@ function renderSkills() {
 }
 
 // ── sending ───────────────────────────────────────────────────────────────────
+// What api/submit takes for a ready attachment: its text, or a stored image's ref.
+const wireAtt = (a) => (a.ref ? { name: a.name, ref: a.ref } : { name: a.name, text: a.text });
+
 async function send(text, atts = []) {
   if (!text.trim() && !atts.length) return false;
   try {
@@ -1335,7 +1359,7 @@ async function submitInput() {
   saveDraft(true);
   closeSuggest();
   // Commands never carry attachments; they stay queued for the next message.
-  const atts = isCmd ? [] : ready.map((a) => ({ name: a.name, text: a.text }));
+  const atts = isCmd ? [] : ready.map(wireAtt);
   const ok = await send(text, atts);
   if (ok && atts.length) {
     attachments = attachments.filter((a) => a.status === "loading");
@@ -1350,7 +1374,7 @@ async function submitInput() {
 
 function queueMessage(text, ready, offline) {
   if (offline) toast("Queued — it is sent when the connection is back.");
-  queue.push({ text, atts: ready.map((a) => ({ name: a.name, text: a.text })) });
+  queue.push({ text, atts: ready.map((a) => ({ ...wireAtt(a), width: a.width, height: a.height, tokens: a.tokens })) });
   attachments = attachments.filter((a) => a.status !== "ready");
   if (input.value === text) { input.value = ""; saveDraft(true); }
   histIdx = -1; histStash = "";
@@ -1388,7 +1412,10 @@ function renderQueue() {
     edit.onclick = () => {
       if (!drop()) return renderQueue();
       input.value = q.text;
-      for (const a of q.atts) attachments.push({ id: ++attSeq, status: "ready", name: a.name, text: a.text, chars: a.text.length });
+      for (const a of q.atts) {
+        attachments.push(a.ref ? { id: ++attSeq, status: "ready", kind: "image", ...a }
+          : { id: ++attSeq, status: "ready", name: a.name, text: a.text, chars: a.text.length });
+      }
       renderQueue(); renderChips(); autosize(); input.focus();
     };
     const x = el("button", "att-x");
@@ -1415,8 +1442,19 @@ function addFiles(files) {
   for (const f of files) uploadOne(f);
 }
 
+// A pasted screenshot arrives as "image.png" (or nameless): give it a name of its own.
+function uploadName(file) {
+  if (file.type?.startsWith("image/") && (!file.name || /^image\.\w+$/i.test(file.name))) {
+    const t = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const ext = (file.type.split("/")[1] || "png").replace("jpeg", "jpg");
+    return `pasted-${pad(t.getHours())}${pad(t.getMinutes())}${pad(t.getSeconds())}.${ext}`;
+  }
+  return file.name || "pasted.txt";
+}
+
 async function uploadOne(file) {
-  const a = { id: ++attSeq, name: file.name || "pasted.txt", status: "loading" };
+  const a = { id: ++attSeq, name: uploadName(file), status: "loading" };
   attachments.push(a);
   renderChips();
   try {
@@ -1429,7 +1467,8 @@ async function uploadOne(file) {
     });
     const j = await r.json().catch(() => ({ error: `upload failed (${r.status})` }));
     if (!r.ok) throw new Error(j.error || `upload failed (${r.status})`);
-    Object.assign(a, { status: "ready", text: j.text, chars: j.chars, pages: j.pages, truncated: j.truncated, kind: j.kind });
+    if (j.kind === "image") Object.assign(a, { status: "ready", kind: "image", ref: j.ref, width: j.width, height: j.height, tokens: j.tokens });
+    else Object.assign(a, { status: "ready", text: j.text, chars: j.chars, pages: j.pages, truncated: j.truncated, kind: j.kind });
   } catch (e) {
     Object.assign(a, { status: "error", error: e.message });
   }
@@ -1442,7 +1481,8 @@ async function uploadOne(file) {
 function updateDraftSize() {
   const box = $("#draft-size");
   const ready = attachments.filter((a) => a.status === "ready");
-  const tokens = Math.ceil((input.value.length + ready.reduce((n, a) => n + (a.chars || 0), 0)) / 4);
+  const tokens = Math.ceil((input.value.length + ready.reduce((n, a) => n + (a.chars || 0), 0)) / 4)
+    + (status.vision === false ? 0 : ready.reduce((n, a) => n + (a.tokens || 0), 0));
   box.hidden = input.value.startsWith("/") || (tokens < 200 && !ready.length);
   if (box.hidden) return;
   const free = Math.max(0, Math.round((status.context_limit || 0) * (100 - (status.ctx_pct || 0)) / 100));
@@ -1460,12 +1500,20 @@ function renderChips() {
   box.replaceChildren(...attachments.map((a) => {
     const chip = el("span", `att ${a.status}`);
     const name = el("span", "att-name");
-    name.append(icon("file", "icon sm"), a.name);
+    if (a.ref) name.append(imageThumb(a, "att-thumb"), a.name);
+    else name.append(icon("file", "icon sm"), a.name);
     name.title = a.name;
     let meta;
     if (a.status === "loading") meta = /\.pdf$/i.test(a.name) ? "converting PDF…" : "reading…";
     else if (a.status === "error") meta = a.error;
-    else {
+    else if (a.ref) {
+      meta = `${a.width}×${a.height} · ~${fmtCount(a.tokens || 0)} tokens`;
+      if (status.vision === false) {
+        chip.classList.add("warn");
+        meta = `${a.width}×${a.height} · not seen`;
+        chip.title = `${status.model || "This model"} can't read images: it gets only the file name`;
+      }
+    } else {
       const tokens = Math.ceil(a.chars / 4);  // rough estimate, same heuristic as the harness
       meta = `${a.pages ? `${a.pages} pages · ` : ""}${fmtCount(a.chars)} chars · ~${fmtCount(tokens)} tokens${a.truncated ? " · truncated" : ""}`;
       const limit = status.context_limit || state?.context_limit || 0;

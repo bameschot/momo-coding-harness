@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from . import attachments as attach_mod
 from . import code_index, ignore_rules, momo_dir
 from .tools import workspace as workspace_mod
 from .mcp import config as mcp_config
@@ -766,6 +767,51 @@ def _format_context(harness) -> str:
     lines.append(f"  (per-category figures are estimates, ~4 chars per token; total ~{b['estimated']:,})")
     return "\n".join(lines)
 
+def _attach_line(a: dict) -> str:
+    if a.get("ref"):
+        return f"  🖼 {a['name']} ({a['width']}×{a['height']})"
+    return f"  📎 {a['name']} ({len(a.get('text') or ''):,} chars)"
+
+
+def _attach(harness: Harness, arg: str) -> str:
+    """/attach: queue a file (text, PDF or image) for the next message, list the
+    queue, or clear it."""
+    queued = harness.pending_attachments
+    if not arg:
+        if not queued:
+            return "No files queued. /attach <path> adds one to your next message."
+        return "Queued for your next message:\n" + "\n".join(_attach_line(a) for a in queued)
+    if arg.lower() == "clear":
+        n = len(queued)
+        harness.pending_attachments = []
+        harness.emit_status()
+        return f"Cleared {n} queued file{'s' if n != 1 else ''}."
+    raw = arg.strip().strip("`'\"")
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = harness.workdir / path
+    try:
+        if path.stat().st_size > attach_mod.MAX_UPLOAD_BYTES:
+            return f"ERROR: {raw} is too large (max {attach_mod.MAX_UPLOAD_BYTES // 1_000_000} MB)"
+        ext = attach_mod.extract(path.name, path.read_bytes())
+    except FileNotFoundError:
+        return f"ERROR: file not found: {raw}"
+    except IsADirectoryError:
+        return f"ERROR: {raw} is a directory"
+    except OSError as e:
+        return f"ERROR: {e}"
+    except attach_mod.AttachmentError as e:
+        return f"ERROR: {e}"
+    att = ext.attachment()
+    harness.pending_attachments.append(att)
+    harness.emit_status()
+    note = ""
+    if ext.kind == "image" and harness._vision() is False:
+        note = f"\n{harness.model} can't read images: it will get only the file name."
+    return (f"Queued for your next message:\n{_attach_line(att)}"
+            + (f"\n  ({len(queued)} files queued)" if len(queued) > 1 else "") + note)
+
+
 def handle(line: str, harness: Harness) -> CommandResult:
     """Parse and execute a /command. Returns CommandResult."""
     parts = line.strip().split(None, 1)
@@ -1495,6 +1541,9 @@ def handle(line: str, harness: Harness) -> CommandResult:
             return CommandResult(handled=True, output="Usage: /unload-skill <name>")
         return CommandResult(handled=True, output=harness.unload_skill(arg.strip()))
 
+    if cmd == "/attach":
+        return CommandResult(handled=True, output=_attach(harness, arg))
+
     if cmd == "/title":
         if not arg:
             state = " (set by you)" if harness.title_locked else ""
@@ -1772,6 +1821,11 @@ def _fence(text: str, lang: str = "") -> str:
     return f"{ticks}{lang}\n{text}\n{ticks}"
 
 
+def _no_refs(text: str) -> str:
+    """Image markers as "[image: name]": an export can't show the store's files."""
+    return attach_mod.expand(text, send=False)[0] if "<image " in text else text
+
+
 def render_markdown(messages: list[dict], full: bool = False,
                     archive: list[dict] = (), meta: dict | None = None) -> str:
     """The conversation as Markdown.  `full` renders everything the harness
@@ -1786,7 +1840,7 @@ def render_markdown(messages: list[dict], full: bool = False,
         if role in ("system", "thinking"):
             continue
         if role == "user":
-            parts.append(f"**You:**\n\n{content}")
+            parts.append(f"**You:**\n\n{_no_refs(content)}")
         elif role == "assistant":
             if content:
                 parts.append(f"**Assistant:**\n\n{content}")
@@ -1821,7 +1875,7 @@ def _render_full_message(m: dict) -> str | None:
         label = "Thinking (not sent back)" if m.get("unsent") else "Thinking"
         return f"**{label}:**\n\n{_fence(content)}"
     if role == "user":
-        return f"**You:**\n\n{content}"
+        return f"**You:**\n\n{_no_refs(content)}"
     if role == "tool":
         return f"**Tool result ({m.get('name', 'tool')}):**\n\n{_fence(content)}"
     if role == "assistant":
@@ -2046,6 +2100,7 @@ Available commands:
   /load-skill <name>  Append a skill's instructions to the system prompt
   /unload-skill <name> Remove a skill from the system prompt
   /sessions           List recent sessions with mode, model and title
+  /attach [<path>|clear]  Queue a text, PDF or image file for your next message (no path: list the queue)
   /title [text|auto]  Show or set the session title (auto = let the model name it)
   /session-titles on|off  Model-generated session titles, refreshed when idle (default on)
   /export [filename]  Export conversation to a Markdown file

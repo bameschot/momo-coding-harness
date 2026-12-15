@@ -7,7 +7,8 @@ Routes
   POST /api/submit    {"text": ...} → same path as typing in the TUI input box
   POST /api/cancel    interrupt the running LLM call
   POST /api/mode      {"mode": ...}
-  POST /api/upload    raw file bytes (X-Filename header) → {"name", "text", ...}
+  POST /api/upload    raw file bytes (X-Filename header) → {"name", "text", ...}, or for
+                      an image {"name", "kind": "image", "ref", "width", "height", "tokens"}
   POST /api/retry     re-send the last user message
   POST /api/edit      {"text": ...} → replace the last user message and re-send
   GET  /api/last-user the last user message's typed text + attachment names
@@ -28,6 +29,7 @@ Routes
   GET  /api/export    the conversation as a Markdown download (?full=1: the full log)
   GET  /api/files     ?path= → directory listing (read-only, confined to the workspace)
   GET  /api/file      ?path= → file contents as text (same conversion as uploads)
+  GET  /api/image     ?ref= → a stored image (attachments, view_image) by its content hash
   GET  /api/files/search ?q= → fuzzy path search for @-mentions
   GET  /api/complete  ?text=&cursor= → input-box completion: /command words and @ paths
   GET  /api/changes   the file checkpoints since the last /keep: per turn, and net per file
@@ -496,6 +498,15 @@ class WebServer:
                         self._json({"path": arg("path"), "entries": res})
                 elif path == "/api/file":
                     self._file(h.workdir, arg("path"))
+                elif path == "/api/image":
+                    ref = arg("ref")
+                    data = attach_mod.load_image(ref)
+                    if data is None:
+                        self._send(HTTPStatus.NOT_FOUND, b"Not found\n")
+                    else:
+                        # Content-addressed: a ref's bytes never change.
+                        self._send(HTTPStatus.OK, data, attach_mod.IMAGE_MIME[ref.rsplit(".", 1)[1]],
+                                   cache="private, max-age=31536000, immutable")
                 elif path == "/api/files/search":
                     self._json({"results": fuzzy_search(workspace_files(h.workdir), arg("q"))})
                 elif path == "/api/complete":
@@ -555,6 +566,11 @@ class WebServer:
                     return
                 except attach_mod.AttachmentError as e:
                     self._json({"error": str(e)}, HTTPStatus.UNPROCESSABLE_ENTITY)
+                    return
+                if ext.kind == "image":
+                    self._json({"name": ext.name, "path": rel, "kind": "image", "ref": ext.ref,
+                                "width": ext.width, "height": ext.height,
+                                "tokens": attach_mod.image_tokens(ext.width, ext.height)})
                     return
                 self._json({"name": ext.name, "path": rel, "text": ext.text, "kind": ext.kind,
                             "chars": len(ext.text), "pages": ext.pages, "truncated": ext.truncated})
@@ -638,12 +654,23 @@ class WebServer:
                     atts = data.get("attachments") or []
                     if not isinstance(text, str) or not isinstance(atts, list) or not all(
                             isinstance(a, dict) and isinstance(a.get("name"), str)
-                            and isinstance(a.get("text"), str) for a in atts):
-                        self._send(HTTPStatus.BAD_REQUEST, b"Expected {text, attachments: [{name, text}]}\n")
+                            and (isinstance(a.get("text"), str) or isinstance(a.get("ref"), str))
+                            for a in atts):
+                        self._send(HTTPStatus.BAD_REQUEST,
+                                   b"Expected {text, attachments: [{name, text} or {name, ref}]}\n")
                         return
+                    files = []
+                    for a in atts:
+                        if isinstance(a.get("text"), str):
+                            files.append({"name": a["name"], "text": a["text"]})
+                        elif (img := attach_mod.stored_image(a["name"], a["ref"])) is not None:
+                            files.append(img)
+                        else:
+                            self._json({"error": f"image {a['name']} is no longer stored — attach it again"},
+                                       HTTPStatus.UNPROCESSABLE_ENTITY)
+                            return
                     try:
-                        outcome = c.submit(text, source="web",
-                                           attachments=[{"name": a["name"], "text": a["text"]} for a in atts])
+                        outcome = c.submit(text, source="web", attachments=files)
                     except Exception as e:  # never let a command crash the server thread silently
                         c.bus.put(ErrorEvent(str(e)))
                         self._json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -748,6 +775,11 @@ class WebServer:
                     ext = attach_mod.extract(name, data)
                 except attach_mod.AttachmentError as e:
                     self._json({"error": str(e)}, HTTPStatus.UNPROCESSABLE_ENTITY)
+                    return
+                if ext.kind == "image":
+                    self._json({"name": ext.name, "kind": "image", "ref": ext.ref,
+                                "width": ext.width, "height": ext.height,
+                                "tokens": attach_mod.image_tokens(ext.width, ext.height)})
                     return
                 self._json({"name": ext.name, "text": ext.text, "kind": ext.kind,
                             "chars": len(ext.text), "pages": ext.pages, "truncated": ext.truncated})

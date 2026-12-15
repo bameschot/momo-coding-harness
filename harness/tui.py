@@ -1350,6 +1350,8 @@ class TUI:
             parts.append("RUN: confirm")
         if ev.background:           # run_command background=true still running (/bg)
             parts.append(f"BG: {len(ev.background)}")
+        if ev.queued_files:         # /attach: sent with the next message
+            parts.append(f"FILES: {ev.queued_files}")
         if ev.net_access != "off":
             parts.append(f"NET: {ev.net_access}" + ("" if ev.net_confirm else " (writes: auto)"))
         if ev.index_enabled:

@@ -77,6 +77,8 @@ class StatusEvent:
     net_cache_max_bytes: int = 64 * 1024 * 1024  # and bytes, whichever comes first
     host: str = ""
     provider: str = ""
+    vision: bool | None = None    # the model reads images (None: the server doesn't say)
+    queued_files: int = 0         # files queued with /attach for the next message
     plan_progress: str = ""  # plan mode: "awaiting approval" | "exec 3/7" | ""
     plan_kind: str = "normal"  # plan mode: the active plan's type, else the next plan's
     stories_approve: str = "each"  # /plan stories approve: each | auto
@@ -177,8 +179,11 @@ class DiffEvent:
 
 @dataclass
 class UserEvent:
-    """Text the user submitted from any frontend (shown in all of them)."""
+    """Text the user submitted from any frontend (shown in all of them).
+    `images`: the pictures it carries ({name, ref, width, height}), in the
+    order of the text's '🖼 name (W×H)' lines, for frontends that show them."""
     text: str
+    images: list = field(default_factory=list)
 
 
 @dataclass

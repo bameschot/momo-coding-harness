@@ -128,6 +128,14 @@ class OllamaClient(LLMClient):
         return ThinkingCaps(toggle=True, levels=DEFAULT_EFFORTS if graded else (),
                             can_disable=not graded, known=True)
 
+    def _probe_vision(self) -> bool | None:
+        """/api/show lists "vision" in the capabilities of a model that reads images."""
+        try:
+            capabilities = self._client.request_json("POST", "/api/show", {"model": self.model}).get("capabilities")
+        except Exception:
+            return None
+        return "vision" in capabilities if isinstance(capabilities, list) else None
+
     def chat(self, messages: list[dict], tools: list[dict],
              think=None, num_ctx: int | None = None,
              on_delta=None) -> ChatResponse:

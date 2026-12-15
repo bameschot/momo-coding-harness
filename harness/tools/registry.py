@@ -77,6 +77,8 @@ class ToolContext:
     # loaded (find_tools).
     discover: str = "off"
     loaded: frozenset = frozenset()
+    # Whether the model reads images (LLMClient.supports_vision); None: unknown.
+    vision: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +110,7 @@ class Tool:
     needs_index: bool = False        # only while the code index is on
     hidden_by_index: bool = False    # not while the code index is on (an index tool replaces it)
     needs_net: bool = False          # only while internet access is on
+    needs_vision: bool = False       # not for a model known not to read images
     needs_run_mode: str | None = None    # only in this /run-mode
     needs_stories: bool | None = None    # True: only for a stories plan; False: never for one
     needs_edit_feature: str | None = None
@@ -159,6 +162,8 @@ class Tool:
         if self.needs_index and not ctx.index_on or self.hidden_by_index and ctx.index_on:
             return None
         if self.needs_net and not ctx.net_on:
+            return None
+        if self.needs_vision and ctx.vision is False:
             return None
         if self.needs_run_mode is not None and ctx.run_mode != self.needs_run_mode:
             return None

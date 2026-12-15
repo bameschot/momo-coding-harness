@@ -62,6 +62,18 @@ async function openPreview(rel) {
   $("#file-preview").hidden = false;
   $("#preview-name").textContent = rel;
   $("#preview-name").title = rel;
+  const isImage = f.kind === "image";
+  $("#preview-copy").hidden = isImage;
+  $("#preview-image").hidden = !isImage;
+  if (isImage) {
+    $("#preview-meta").textContent = `${f.width}×${f.height} · ~${f.tokens} tokens`;
+    const im = $("#preview-image img");
+    im.src = `api/image?ref=${encodeURIComponent(f.ref)}`;
+    im.alt = rel;
+    $(".preview-scroll").hidden = $(".preview-md").hidden = true;
+    $("#preview-render").hidden = $("#preview-all").hidden = true;
+    return true;
+  }
   const lines = f.text.split("\n").length;
   $("#preview-meta").textContent = `${f.pages ? f.pages + " pages · " : ""}${lines} lines${f.truncated ? " · truncated" : ""}`;
   // A big file shows its start first: the gutter and the highlighted copy of a
@@ -187,8 +199,9 @@ export function initFiles(h) {
   $("#preview-attach").onclick = () => {
     const f = previewFile;
     if (!f) return;
-    hooks.attach({ name: f.name, text: f.text, chars: f.chars, pages: f.pages,
-                   truncated: f.truncated, kind: f.kind });
+    hooks.attach(f.kind === "image"
+      ? { name: f.name, kind: "image", ref: f.ref, width: f.width, height: f.height, tokens: f.tokens }
+      : { name: f.name, text: f.text, chars: f.chars, pages: f.pages, truncated: f.truncated, kind: f.kind });
     flash($("#preview-attach"), "Attached ✓");
   };
   $("#preview-insert").onclick = () => { if (previewFile) hooks.insertPath(previewFile.path); };

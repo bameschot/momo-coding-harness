@@ -148,8 +148,21 @@ class LLMClient(ABC):
         return caps
 
     def forget_thinking_caps(self):
-        """Drop what was read, e.g. after the server may have been relaunched."""
+        """Drop what was read (thinking and vision), e.g. after the server may
+        have been relaunched."""
         self.__dict__.get("_think_caps", {}).clear()
+        self.__dict__.get("_vision", {}).clear()
+
+    def supports_vision(self) -> bool | None:
+        """Whether the served model reads images: True, False, or None when the
+        server doesn't say.  Read once per model, like thinking_caps()."""
+        cache = self.__dict__.setdefault("_vision", {})
+        if self.model not in cache:
+            cache[self.model] = self._probe_vision()
+        return cache[self.model]
+
+    def _probe_vision(self) -> bool | None:
+        return None
 
     def refresh_thinking_caps(self) -> ThinkingCaps:
         """Read them again now: the server may have been relaunched with another

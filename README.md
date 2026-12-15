@@ -25,6 +25,7 @@ pip install -r requirements.txt
 |---|---|---|
 | `tree-sitter` + grammar wheels | Code navigation tools and the code index | Those tools are not offered |
 | `pypdf` | PDF attachments in the web UI | PDFs are rejected; text files still work |
+| `Pillow` (not in `requirements.txt`) | Scales attached images down to 1568 px on the longer edge before they are stored and sent | Images are sent at their own size |
 
 `--web-tls auto` additionally uses the `openssl` command, which macOS and Linux ship.
 
@@ -76,6 +77,7 @@ Options:
 | `--web-only` | off | Run only the web UI, without the terminal UI (`--headless` is its old name, still accepted) |
 | `--web-public-url` | — | The address to show for the web UI when it is reached through a port mapping or proxy (momo-box sets it) |
 | `-p` / `--prompt` | — | Run one prompt without any UI and exit. See [Headless runs](#headless-runs) |
+| `--attach PATH` | — | With `-p`: attach a text, PDF or image file to the prompt (repeatable) |
 | `--environment-note` | — | An extra line for the system prompt's environment block (repeatable, not saved). See [Containers](#containers-momo-box) |
 | `--turn-marker` | — | A JSON file rewritten after every finished turn, for a watcher outside momo (momo-box's sync) |
 
@@ -100,6 +102,7 @@ python momo-coding-harness.py --provider llamacpp --host http://localhost:8080 -
 ```bash
 python momo-coding-harness.py -p "why does test_parse fail?" --mode coding
 pytest -x 2>&1 | python momo-coding-harness.py -p "explain this failure"   # piped stdin is attached
+python momo-coding-harness.py -p "what is wrong in this UI?" --attach shot.png   # a picture, for a vision model
 python momo-coding-harness.py -p - < task.md                               # the prompt itself from stdin
 ```
 
@@ -381,11 +384,23 @@ Click the **paperclip** button next to the input box, drag files anywhere onto t
 
 - **Text-based files**, such as source code, JSON, CSV, XML, YAML, Markdown and logs, are included as text. UTF-8 is expected. UTF-16/32 files with a byte-order mark and legacy Windows-1252 text are converted too.
 - **PDFs** are converted to plain text on the machine running the harness, with a `[page N]` marker before each page. This needs the `pypdf` package (in `requirements.txt`). Scanned PDFs that contain only images have no text to extract and are rejected with a message.
-- **Binary files** such as images, archives and executables are rejected.
+- **Images** (PNG, JPEG, GIF, WebP, up to 20 MB) are sent as pictures to a model that can read them. The chip shows a thumbnail, the size and an estimated token count. See [Images](#images).
+- **Other binary files** such as archives and executables are rejected.
 - Conversion starts as soon as a file is picked. Each chip shows its size, page count and an estimated token count, and turns amber when the file would take more than a quarter of the context window. Use ✕ to remove a file before sending.
 - Limits: 25 MB per file, and at most 1,000,000 characters of text per file (the rest is cut off, and the chip says *truncated*).
 
 The model receives the full content, wrapped in `<attachment name="…" chars="…">…</attachment>` blocks after your text. The conversation, in both the browser and the TUI, shows a compact `📎 data.csv (1,234 chars)` line instead. Only the typed text goes into the input history. Attachments can't be combined with a `/command`: they stay queued until the next message. They also work when answering a question from the model.
+
+In the TUI, `/attach <path>` queues a file (text, PDF or image; relative to the workspace, or an absolute path) for your next message. `/attach` alone lists the queue and `/attach clear` empties it. The status bar shows `FILES: N` while files are queued. Headless runs take `--attach PATH`.
+
+### Images
+
+Pictures reach the model in three ways: attached by you (paperclip, drag and drop, or a pasted screenshot in the web UI; `/attach` in the TUI; `--attach` with `-p`), or looked at by the model itself with the **`view_image`** tool, which opens a PNG, JPEG, GIF or WebP file in the workspace. `read_file` on an image points the model to `view_image`.
+
+- **Vision support is detected.** Ollama lists `vision` among a model's capabilities (e.g. `qwen2.5vl`, `gemma3`, `llava`). llama.cpp reports it when `llama-server` was started with a multimodal projector (`--mmproj`). For a model that can't read images, `view_image` is not offered, image chips turn amber, and a message with a picture gets a warning: the model receives only `[image: name — not shown: … can't read images]`. When the server doesn't say, images are sent.
+- **Only recent images are sent.** The pictures in your last 3 messages, and the `view_image` results since then, go with each request. Older ones are replaced by `[image: name — no longer shown]`, so they stop costing context. Attach the image again to bring it back.
+- **Storage:** each image is stored once, by a hash of its contents, in `~/.momo-harness/images/`. The message itself only holds a small `<image name=… ref=… width=… height=…/>` marker, so sessions stay small, and retry, edit and reloading a session keep their pictures. The conversation shows a thumbnail in the web UI and a `🖼 name (W×H)` line in the TUI.
+- **Size:** with `Pillow` installed, images over 1568 px on the longer edge are scaled down before they are stored. Without it, they are sent as they are; the model server scales them itself. Context use is estimated at roughly 256 to 1,600 tokens an image, depending on its size.
 
 ### Sessions
 
@@ -979,6 +994,7 @@ Each tool is one file in [`harness/tools/builtin/`](harness/tools/builtin/): its
 | `file_info` | File/directory metadata: exists, type, size, mtime, line count |
 | `find_files` | Find files using glob patterns (`*.py`, `src/**/*.ts`). Simple patterns are recursive automatically. |
 | `read_file` | Read a file, optionally a specific line range |
+| `view_image` | Look at a PNG, JPEG, GIF or WebP file in the workspace (only for a model that can read images; see [Images](#images)) |
 | `grep_file` | Regex search in a single file — returns matching lines |
 | `grep_files` | Recursive regex search across a directory — returns matching lines |
 | `grep_extract` | Extract only the matched text (or a capture group) from a single file |
@@ -1709,6 +1725,7 @@ In the web UI the book button in the header does the same with checkboxes, showi
 | `html-javascript` | Semantic HTML, accessibility, modern JS patterns and pitfalls |
 | `java` | Java patterns |
 | `kotlin` | Kotlin patterns |
+| `mermaid` | Mermaid diagrams (flowchart, sequence, class, state, ER) drawn from the real code, and the syntax traps that stop them rendering |
 | `maven-dependency-updates` | Find newer Maven Central versions, map the CVEs each upgrade fixes (needs `/net on`), apply upgrades |
 | `python` | Python patterns |
 | `rust` | Ownership, borrowing, error handling, idiomatic Rust |
@@ -1938,6 +1955,7 @@ Type any command in the input bar:
 | `/sessions` | List up to 20 recent sessions with mode and model |
 | `/session` | Show the current session file path |
 | `/session <name>` | Load a saved session by exact name or partial prefix (e.g. `2026-06-22` matches the first session from that date) |
+| `/attach [<path>\|clear]` | Queue a text, PDF or image file for your next message; no path lists the queue (see [Attaching files](#attaching-files)) |
 | `/export` | Export the conversation to a Markdown file in the working directory (filename: `conversation-<timestamp>.md`) |
 | `/export <filename>` | Export to a specific filename |
 | `/export full [filename]` | Export the full log: system prompt, thinking, tool calls with arguments, complete tool results, and the history compaction or a loop reset removed (default filename: `conversation-full-<timestamp>.md`). Secret request headers are masked. Compacted messages are kept in the session file for this, from compactions made after this feature landed |

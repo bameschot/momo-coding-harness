@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
 
@@ -37,6 +38,31 @@ def _prompt_cost(usage: dict, timings: dict) -> dict:
     ms = timings.get("prompt_ms")
     return {"cached_tokens": cached if isinstance(cached, int) else None,
             "prompt_ms": float(ms) if isinstance(ms, (int, float)) else None}
+
+
+def _image_mime(b64: str) -> str:
+    """The MIME type of a base64 image, from its first bytes."""
+    try:
+        head = base64.b64decode(b64[:24])
+    except ValueError:
+        return "image/png"
+    if head.startswith(b"\xff\xd8"):
+        return "image/jpeg"
+    if head.startswith(b"GIF8"):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
+
+
+def _with_images(msg: dict, images: list[str]) -> dict:
+    """An OpenAI message whose content is text plus image_url parts (base64 data
+    URLs, which llama-server decodes for a model started with --mmproj)."""
+    text = msg.get("content") or ""
+    parts: list[dict] = [{"type": "text", "text": text}] if text else []
+    parts += [{"type": "image_url", "image_url": {"url": f"data:{_image_mime(b)};base64,{b}"}}
+              for b in images]
+    return {**msg, "content": parts}
 
 
 class LlamaCppClient(LLMClient):
@@ -96,7 +122,8 @@ class LlamaCppClient(LLMClient):
         - each following `tool` result needs a `tool_call_id` linking it back to
           the call it answers;
         - reasoning the harness sends back (`reasoning`) goes in
-          `reasoning_content`, where the chat template looks for it.
+          `reasoning_content`, where the chat template looks for it;
+        - `images` (base64, Ollama's field) become image_url content parts.
 
         The harness emits an assistant turn's tool calls followed immediately by
         their results in order, so a FIFO of generated ids pairs them up."""
@@ -130,12 +157,13 @@ class LlamaCppClient(LLMClient):
                 else:
                     cid = f"call_{counter}"
                     counter += 1
-                out.append({"role": "tool",
-                            "tool_call_id": cid,
-                            "content": m.get("content", "")})
+                msg = {"role": "tool", "tool_call_id": cid, "content": m.get("content", "")}
+                out.append(_with_images(msg, m["images"]) if m.get("images") else msg)
             elif role == "assistant" and "reasoning" in m:
                 out.append({k: v for k, v in m.items() if k != "reasoning"}
                            | ({"reasoning_content": m["reasoning"]} if m["reasoning"] else {}))
+            elif m.get("images"):
+                out.append(_with_images({k: v for k, v in m.items() if k != "images"}, m["images"]))
             else:
                 out.append(m)
         return out
@@ -157,6 +185,15 @@ class LlamaCppClient(LLMClient):
             levels = _template_efforts(template) or DEFAULT_EFFORTS
         toggle = "enable_thinking" in template
         return ThinkingCaps(toggle=toggle, levels=levels, can_disable=toggle, known=True)
+
+    def _probe_vision(self) -> bool | None:
+        """/props: `modalities.vision` is true when the server was started with
+        a multimodal projector (--mmproj)."""
+        try:
+            modalities = self._client.request_json("GET", "/props").get("modalities")
+        except Exception:
+            return None
+        return bool(modalities.get("vision")) if isinstance(modalities, dict) else None
 
     def chat(self, messages: list[dict], tools: list[dict],
              think=None, num_ctx: int | None = None,

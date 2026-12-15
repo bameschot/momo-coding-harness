@@ -7,6 +7,7 @@ import json
 import re
 from datetime import datetime
 
+from . import attachments as attach_mod
 from . import transcript as transcript_mod
 from .events import ChatEvent, DoneEvent
 from .toolcall_text import _extract_and_strip_thinking
@@ -383,6 +384,8 @@ def format_for_summary(messages: list[dict]) -> str:
     for m in messages:
         role = m.get("role", "")
         content = content_text(m)
+        if "<image " in content:      # a picture as its name, never its store ref
+            content = attach_mod.expand(content, send=False)[0]
         if role == "user":
             parts.append(f"User: {content}")
         elif role == "assistant":

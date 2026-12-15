@@ -103,6 +103,9 @@ def main():
     headless.add_argument("-p", "--prompt", default=None, metavar="TEXT",
                           help="Run this prompt and exit ('-' reads it from stdin; piped "
                                "stdin with TEXT is attached to it)")
+    headless.add_argument("--attach", action="append", default=[], metavar="PATH",
+                          help="With -p: attach a text, PDF or image file to the prompt "
+                               "(repeatable)")
     headless.add_argument("--yes", action="store_true", default=False,
                           help="With -p: answer yes to confirmations (run-confirm, network "
                                "writes, MCP and tool approvals)")
@@ -173,7 +176,7 @@ def main():
     # workspace's last session (session.restore_target); --fresh reopens nothing.
     # A -p run starts a new session unless --continue or --session says otherwise.
     if one_shot:
-        prompt = _headless_prompt(args.prompt, parser)
+        prompt = _headless_prompt(args.prompt, parser, args.attach)
         if args.session:
             last, remembered = session_mod.find_session(args.session), None
             if last is None:
@@ -397,22 +400,41 @@ def _stdin_to_attach() -> str | None:
     return stdin.read()
 
 
-def _headless_prompt(text: str, parser: argparse.ArgumentParser) -> str:
+def _attach_files(paths: list[str], parser: argparse.ArgumentParser) -> list[dict]:
+    """--attach PATH...: each file as compose() takes it (text, PDF text or a
+    stored image); a file that can't be attached stops the run."""
+    out = []
+    for raw in paths:
+        path = Path(raw).expanduser()
+        try:
+            if path.stat().st_size > attach_mod.MAX_UPLOAD_BYTES:
+                parser.error(f"--attach {raw}: too large (max {attach_mod.MAX_UPLOAD_BYTES // 1_000_000} MB)")
+            out.append(attach_mod.extract(path.name, path.read_bytes()).attachment())
+        except (OSError, attach_mod.AttachmentError) as e:
+            parser.error(f"--attach {raw}: {e}")
+    return out
+
+
+def _headless_prompt(text: str, parser: argparse.ArgumentParser,
+                     attach: list[str] | None = None) -> str:
     """The -p prompt: TEXT, stdin for '-', or TEXT with piped stdin attached
-    (`pytest 2>&1 | momo -p "why does this fail?"`)."""
+    (`pytest 2>&1 | momo -p "why does this fail?"`), plus any --attach files."""
+    files = _attach_files(attach or [], parser)
     try:
         if text == "-":
             piped = sys.stdin.read() if sys.stdin is not None else ""
             if not piped.strip():
                 parser.error("-p -: stdin is empty")
-            return piped
+            return attach_mod.compose(piped, files) if files else piped
         piped = _stdin_to_attach()
     except (OSError, UnicodeDecodeError) as e:
         parser.error(f"-p: could not read stdin: {e}")
-    if not text.strip() and not (piped or "").strip():
+    if not text.strip() and not (piped or "").strip() and not files:
         parser.error("-p: the prompt is empty")
     if piped and piped.strip():
-        return attach_mod.compose(text, [{"name": "stdin", "text": piped}])
+        files = [{"name": "stdin", "text": piped}] + files
+    if files:
+        return attach_mod.compose(text, files)
     return text
 
 

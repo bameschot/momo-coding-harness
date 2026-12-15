@@ -58,6 +58,7 @@ from .toolcall_text import (_derive_write_path, _extract_and_strip_thinking,
                             recover_text_calls, template_leak,
                             _strip_turn_markers, announces_next_step, partial_text_call)
 from . import settle
+from . import attachments as attach_mod
 
 # DIFF_TOOLS (Tool.diff): tools whose result a frontend may receive as
 # DiffEvents instead of a ToolResultEvent; served to the web UI.  The harness
@@ -156,6 +157,10 @@ def _mask_messages(messages: list[dict]) -> list[dict]:
 
 # ── context budget ────────────────────────────────────────────────────────────
 
+# Pictures go to the model with the last this-many user messages (and the
+# view_image results since then); older ones become a one-line stub, so they
+# stop costing context and upload time on every request.
+IMAGE_KEEP_TURNS = 3
 _READ_RESERVE = 10             # % of the context window a read_file must leave free
 _READ_FLOOR_TOKENS = 1000      # a read may always use this much, so a nearly full
                                # context (compaction runs only past the limit) never
@@ -566,6 +571,8 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
         self.search_sources = search_mod.SourceRegistry()
         self.active_skills: list[str] = []
         self.input_history: list[str] = []
+        # Files queued with /attach ([{name, text}] or images): the next message takes them.
+        self.pending_attachments: list[dict] = []
         # Idle recap: when on, momo recaps the last turns in its speech bubble after
         # the user has been idle for idle_recap_secs (driven by the Controller).
         self.idle_recap: bool = False
@@ -1123,7 +1130,8 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
         return ToolContext(role=role, run_mode=self.run_mode, edit_features=self.edit_features,
                            index_on=self.index is not None, net_on=self.net_access != "off",
                            tdd=tdd, stories=stories, search_sources=self.search_sources,
-                           discover=self.tools_discover, loaded=frozenset(self.loaded_tools))
+                           discover=self.tools_discover, loaded=frozenset(self.loaded_tools),
+                           vision=self._vision())
 
     def _current_tools(self) -> list[dict]:
         """Tool set for the current mode (and, in plan mode, the current phase):
@@ -1936,9 +1944,12 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
         # Kept apart as well as counted under "tools", so _estimate can leave it out.
         cats["schemas"] = self._schema_tokens()
         cats["tools"] += cats["schemas"]
+        images = self._image_tokens()
         for m in list(self.messages):
             role = m.get("role")
             text = content_text(m)
+            if id(m) in images:
+                cats["user" if role == "user" else "tool_results"] += images[id(m)]
             if role == "system":
                 # The generated tool reference is part of the system prompt text,
                 # but it is spent on tools, so it is attributed to them.
@@ -2191,6 +2202,70 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
                 m = {k: v for k, v in m.items() if k != NOTE_KEY}
             reasoning = None
             out.append(m)
+        return self._with_images(out)
+
+    def _vision(self) -> bool | None:
+        """Whether the served model reads images (None: the server doesn't say)."""
+        try:
+            return self.client.supports_vision()
+        except Exception:
+            return None
+
+    def _image_cut(self, messages: list[dict]) -> int:
+        """Index of the first message whose images are still sent: the
+        IMAGE_KEEP_TURNS-th user message from the end (0 when there are fewer)."""
+        seen = 0
+        for i in range(len(messages) - 1, -1, -1):
+            m = messages[i]
+            if m.get("role") == "user" and not is_note(m):
+                seen += 1
+                if seen >= IMAGE_KEEP_TURNS:
+                    return i
+        return 0
+
+    @staticmethod
+    def _carries_images(m: dict) -> bool:
+        """User messages and view_image results may hold image markers (other
+        tool results are file contents, where a marker is just text)."""
+        role = m.get("role")
+        return role == "user" or (role == "tool" and m.get("name") == "view_image")
+
+    def _with_images(self, messages: list[dict]) -> list[dict]:
+        """Image markers turned into the request's `images` field (base64, as
+        Ollama takes them; the llama.cpp adapter makes content parts of them):
+        only in recent messages, and only for a model that reads images.  The
+        rest become "[image: name — why]" lines.  Works on copies."""
+        vision = self._vision()
+        cut = self._image_cut(messages)
+        out = []
+        for i, m in enumerate(messages):
+            content = m.get("content")
+            if not (self._carries_images(m) and isinstance(content, str) and "<image " in content):
+                out.append(m)
+                continue
+            send = vision is not False and i >= cut
+            why = (f"not shown: {self.model} can't read images" if vision is False
+                   else "no longer shown")
+            text, images = attach_mod.expand(content, send, why)
+            m = {**m, "content": text}
+            if images:
+                m["images"] = [img["data"] for img in images]
+            out.append(m)
+        return out
+
+    def _image_tokens(self) -> dict[int, int]:
+        """Estimated tokens of the images the next request sends, by message id."""
+        if self._vision() is False:
+            return {}
+        cut = self._image_cut(self.messages)
+        out = {}
+        for i, m in enumerate(self.messages[cut:], cut):
+            content = m.get("content")
+            if self._carries_images(m) and isinstance(content, str) and "<image " in content:
+                n = sum(attach_mod.image_tokens(img["width"], img["height"])
+                        for img in attach_mod.images_in(content))
+                if n:
+                    out[id(m)] = n
         return out
 
     def _preserve_thinking(self) -> bool | None:
@@ -2308,6 +2383,7 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
                 return
             if self.mode == "plan" and self.plan is None:
                 self._note_planning_message(text)
+            self._note_unseen_images(text)
             # An earlier turn that errored or was interrupted can leave a user or
             # tool message last; _append_user keeps the turn order valid.
             self._append_user(text)
@@ -2327,6 +2403,17 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
             self.emit_status()
             self._autosave()
             self.event_queue.put(self._done_event(changes=True))
+
+    def _note_unseen_images(self, text: str) -> None:
+        """Tell the user when the pictures in their message won't reach the model."""
+        imgs = attach_mod.images_in(text)
+        if not imgs or self._vision() is not False:
+            return
+        names = ", ".join(i["name"] for i in imgs)
+        self.event_queue.put(ChatEvent("system",
+            f"WARNING: {self.model} can't read images, so it gets only the name of {names}. "
+            "Switch to a vision model (Ollama: one listing the vision capability, e.g. "
+            "qwen2.5vl or gemma3; llama.cpp: a server started with --mmproj) to send pictures."))
 
     def report_crash(self, where: str, exc: BaseException) -> None:
         """A worker run raised (a bug, not a tool error — those become results):
@@ -3015,7 +3102,8 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
                 else:
                     shown = self._emit_diff(name, args, result, diff_old, diff_existed)
                 if not shown:
-                    self.event_queue.put(ToolResultEvent(name, result))
+                    self.event_queue.put(ToolResultEvent(
+                        name, attach_mod.summarize(result) if name == "view_image" else result))
                 if name in NET_TOOL_NAMES:
                     self.emit_status()        # the page cache changed: refresh the NET popover
                 self.logger.log_tool_result(self.mode, self.client.model, name, len(result))
@@ -3589,6 +3677,8 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
             net_cache_max_bytes=cache["max_bytes"],
             host=self.client.host,
             provider=self.provider,
+            vision=self._vision(),
+            queued_files=len(self.pending_attachments),
             plan_progress=self._plan_progress(),
             plan_kind=self._plan_kind_shown(),
             title=self.title,

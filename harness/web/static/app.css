@@ -606,6 +606,14 @@ body.wide #transcript > *, body.wide #composer > * { max-width: none; }
 .att .att-x { display: inline-flex; background: none; border: none; cursor: pointer; color: var(--muted); padding: 2px 3px; border-radius: var(--r-xs); }
 .att .att-x:hover { color: var(--danger); }
 .att-note { font-size: var(--fs-sm); color: var(--warn); align-self: center; }
+.att .att-thumb { display: inline-flex; flex: none; }
+.att .att-thumb img { width: 28px; height: 28px; object-fit: cover; border-radius: var(--r-xs); display: block; }
+
+/* 🖼 images inside sent messages, and an image file's preview */
+.msg.user .img-thumb { display: inline-block; margin: 4px 0; }
+.msg.user .img-thumb img { display: block; max-width: min(320px, 100%); max-height: 240px; border-radius: var(--r-sm); border: 1px solid var(--border); }
+.preview-image { flex: 1; overflow: auto; padding: 12px; }
+.preview-image img { display: block; max-width: 100%; height: auto; border-radius: var(--r-sm); border: 1px solid var(--border); background: var(--surface-2); }
 
 .drop-hint {
   position: absolute; inset: 0; display: grid; place-items: center; z-index: 12;
