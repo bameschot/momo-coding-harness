@@ -168,12 +168,24 @@ class LlamaCppClient(LLMClient):
                 out.append(m)
         return out
 
+    def _props(self) -> dict:
+        """GET /props, reused for 5 s: the thinking and vision probes run
+        back to back (refresh_backend) and need one answer, not two."""
+        import time
+        now = time.monotonic()
+        cached = self.__dict__.get("_probe_cache")
+        if cached and now - cached[0] < 5 and cached[1] == self.host:
+            return cached[2]
+        props = self._client.request_json("GET", "/props")
+        self._probe_cache = (now, self.host, props)
+        return props
+
     def _probe_thinking(self) -> ThinkingCaps:
         """/props: the template's `enable_thinking` switch (Qwen3-style) and
         the server's own `supports_reasoning_effort` (gpt-oss, Qwen3.8), with
         the effort words read from the template itself."""
         try:
-            props = self._client.request_json("GET", "/props")
+            props = self._props()
         except Exception:
             return ThinkingCaps()
         template = props.get("chat_template") or ""
@@ -190,7 +202,7 @@ class LlamaCppClient(LLMClient):
         """/props: `modalities.vision` is true when the server was started with
         a multimodal projector (--mmproj)."""
         try:
-            modalities = self._client.request_json("GET", "/props").get("modalities")
+            modalities = self._props().get("modalities")
         except Exception:
             return None
         return bool(modalities.get("vision")) if isinstance(modalities, dict) else None

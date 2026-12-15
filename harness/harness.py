@@ -44,7 +44,7 @@ from . import think_trim
 from . import think_watch
 from .tools.dispatcher import written_paths
 from . import code_index, code_nav, ignore_rules
-from .events import (AskUserEvent, ChatEvent, DiffEvent, DoneEvent, ErrorEvent,  # noqa: F401
+from .events import (AskUserEvent, ChatEvent, DiffEvent, DoneEvent, ErrorEvent, ImageEvent,  # noqa: F401
                      StatusEvent, ThinkEvent, ToolCallEvent, ToolResultEvent)
 from .prompts import (_index_banner, MODES,
                       _PLAN_EXECUTION_RULES, _PLAN_STORIES_RULES, _PLAN_TDD_EXECUTION_RULES,
@@ -157,9 +157,12 @@ def _mask_messages(messages: list[dict]) -> list[dict]:
 
 # ── context budget ────────────────────────────────────────────────────────────
 
-# Pictures go to the model with the last this-many user messages (and the
-# view_image results since then); older ones become a one-line stub, so they
-# stop costing context and upload time on every request.
+# Pictures go to the model with the last IMAGE_KEEP_TURNS to 2*IMAGE_KEEP_TURNS-1
+# user messages (and the view_image results since then); older ones become a
+# one-line stub, so they stop costing context and upload time on every request.
+# The window moves in steps of IMAGE_KEEP_TURNS: each move changes an early
+# message, which makes the server process the prompt again from there (and
+# encode the remaining images again), so it should not happen every turn.
 IMAGE_KEEP_TURNS = 3
 _READ_RESERVE = 10             # % of the context window a read_file must leave free
 _READ_FLOOR_TOKENS = 1000      # a read may always use this much, so a nearly full
@@ -342,6 +345,12 @@ def _server_error_kind(e: Exception) -> str:
     if status in _RETRY_STATUSES or (status is None and _RX_TRANSIENT.search(text)):
         return "transient"
     return ""
+
+
+# An error that names an image (llama.cpp: "Failed to load image or audio
+# file"; Ollama: "image: unknown format", "failed to decode image").
+_RX_IMAGE_ERROR = re.compile(r"\bimage|mmproj|multimodal|vision", re.I)
+_IMAGE_RETRIES = 3     # resends per turn after leaving out an image the server rejected
 
 
 def _clip_error(e: Exception) -> str:
@@ -573,6 +582,15 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
         self.input_history: list[str] = []
         # Files queued with /attach ([{name, text}] or images): the next message takes them.
         self.pending_attachments: list[dict] = []
+        # Scale, turn upright and convert images before storing them (the web UI
+        # does it in the browser, momo with Pillow).  /image-prep
+        self.image_prep: bool = True
+        # Images the model server rejected (left out of requests), those it read,
+        # and those the last request carried (refs; names for the warning).
+        self._bad_images: set[str] = set()
+        self._ok_images: set[str] = set()
+        self._sent_images: set[str] = set()
+        self._sent_names: dict[str, str] = {}
         # Idle recap: when on, momo recaps the last turns in its speech bubble after
         # the user has been idle for idle_recap_secs (driven by the Controller).
         self.idle_recap: bool = False
@@ -728,6 +746,7 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
     def provide_user_input(self, text: str):
         """Called from a frontend thread when the user answers a mid-task question."""
         self.awaiting_input = False
+        self._note_unseen_images(text)
         self._user_input_queue.put(text)
 
     def _tool_run_ctx(self, name: str) -> ToolRunContext | None:
@@ -1087,7 +1106,7 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
         with self._backend_lock:
             c = self.client
             before = (c.model, self.model_max_ctx, self.context_limit, c.thinking_caps(),
-                      self.backend_reachable)
+                      self.backend_reachable, c.supports_vision())
             if not c.list_models():
                 was, self.backend_reachable = self.backend_reachable, False
                 return was is not False
@@ -1095,7 +1114,8 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
             self._reconcile_fixed_model()
             self._fit_fixed_limit(self._sync_context_limit())
             caps = c.refresh_thinking_caps()
-            after = (c.model, self.model_max_ctx, self.context_limit, caps, True)
+            after = (c.model, self.model_max_ctx, self.context_limit, caps, True,
+                     c.supports_vision())
             old_model, old_window = before[:2]
             changes = []
             if c.model != old_model:
@@ -1571,7 +1591,8 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
                             run_output_limit=self.run_output_limit,
                             search_sources=self.search_sources,
                             edit_features=self.edit_features, run_exit=run_exit,
-                            run_compact=self.cavecat != "off",
+                            run_compact=self.cavecat != "off", image_prep=self.image_prep,
+                            attached_images=self._attached_names() if name == "view_image" else (),
                             # a story leaves no server behind for the next one (run 6:
                             # 17 "Address already in use" from `python3 server.py &`)
                             run_reap=ExploreMixin._sub_role(self) is not None,
@@ -2212,16 +2233,15 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
             return None
 
     def _image_cut(self, messages: list[dict]) -> int:
-        """Index of the first message whose images are still sent: the
-        IMAGE_KEEP_TURNS-th user message from the end (0 when there are fewer)."""
-        seen = 0
-        for i in range(len(messages) - 1, -1, -1):
-            m = messages[i]
-            if m.get("role") == "user" and not is_note(m):
-                seen += 1
-                if seen >= IMAGE_KEEP_TURNS:
-                    return i
-        return 0
+        """Index of the first message whose images are still sent.  User
+        messages are counted in blocks of IMAGE_KEEP_TURNS; the window starts at
+        the block boundary that leaves at least IMAGE_KEEP_TURNS of them in it,
+        so it keeps 3-5 messages and moves only every third message."""
+        users = [i for i, m in enumerate(messages)
+                 if m.get("role") == "user" and not is_note(m)]
+        k = IMAGE_KEEP_TURNS
+        first = max(0, (len(users) - k) // k * k)
+        return users[first] if users else 0
 
     @staticmethod
     def _carries_images(m: dict) -> bool:
@@ -2238,6 +2258,7 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
         vision = self._vision()
         cut = self._image_cut(messages)
         out = []
+        sent: set[tuple[str, str]] = set()   # (ref, name) of the images this request carries
         for i, m in enumerate(messages):
             content = m.get("content")
             if not (self._carries_images(m) and isinstance(content, str) and "<image " in content):
@@ -2246,12 +2267,26 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
             send = vision is not False and i >= cut
             why = (f"not shown: {self.model} can't read images" if vision is False
                    else "no longer shown")
-            text, images = attach_mod.expand(content, send, why)
+            text, images = attach_mod.expand(content, send, why, skip=self._bad_images)
             m = {**m, "content": text}
             if images:
                 m["images"] = [img["data"] for img in images]
+                sent.update((img["ref"], img["name"]) for img in images)
             out.append(m)
+        self._sent_images = {ref for ref, _ in sent}
+        self._sent_names = dict(sent)
         return out
+
+    def _reject_images(self, e: Exception) -> list[str]:
+        """After a failed request that sent images and names one in its error:
+        mark the images the server never read before as unreadable (all of
+        them, if it had read each one already), so later requests leave them
+        out.  Returns their names; [] when the error is not about images."""
+        if not self._sent_images or not _RX_IMAGE_ERROR.search(str(e)):
+            return []
+        bad = (self._sent_images - self._ok_images) or set(self._sent_images)
+        self._bad_images |= bad
+        return sorted({self._sent_names.get(r, r) for r in bad})
 
     def _image_tokens(self) -> dict[int, int]:
         """Estimated tokens of the images the next request sends, by message id."""
@@ -2263,7 +2298,8 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
             content = m.get("content")
             if self._carries_images(m) and isinstance(content, str) and "<image " in content:
                 n = sum(attach_mod.image_tokens(img["width"], img["height"])
-                        for img in attach_mod.images_in(content))
+                        for img in attach_mod.images_in(content)
+                        if attach_mod.sendable(img) and img["ref"] not in self._bad_images)
                 if n:
                     out[id(m)] = n
         return out
@@ -2383,7 +2419,6 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
                 return
             if self.mode == "plan" and self.plan is None:
                 self._note_planning_message(text)
-            self._note_unseen_images(text)
             # An earlier turn that errored or was interrupted can leave a user or
             # tool message last; _append_user keeps the turn order valid.
             self._append_user(text)
@@ -2391,6 +2426,7 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
                 self.emit_status()
                 if (note := self.think_note()):
                     self.event_queue.put(ChatEvent("system", note))
+            self._note_unseen_images(text)     # vision as the server says now
             tools = [] if not self.tools_enabled else self._current_tools()
             outcome = self._run_loop(tools, 40 if self.mode == "design" else 100)
             if outcome == "plan_approved":
@@ -2495,6 +2531,7 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
         think_stops = 0        # replies the reasoning watch stopped, at most STOPS_PER_TURN
         server_retries = 0     # retries of a transient server error in a row
         overflow_compacted = False   # one compaction per turn after "prompt too long"
+        image_retries = 0      # resends after leaving out an image the server could not read
         idle_calls = 0         # tool calls in a row that changed nothing (/progress-note)
         idle_notes = 0         # notes about them, at most _IDLE_NOTES
         loop_role = self._loop_role()
@@ -2593,6 +2630,17 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
                     self.event_queue.put(ChatEvent("system", "Interrupted."))
                     return "cancelled"
                 kind = _server_error_kind(e)
+                if (kind != "overflow" and image_retries < _IMAGE_RETRIES
+                        and (bad := self._reject_images(e))):
+                    # The server could not decode a picture.  Left in, it would
+                    # fail every request while it is in the image window.
+                    image_retries += 1
+                    which = bad[0] if len(bad) == 1 else "one of " + ", ".join(bad)
+                    self.event_queue.put(ChatEvent("system",
+                        f"WARNING: the model server could not read {which} ({_clip_error(e)}). "
+                        f"{'It is' if len(bad) == 1 else 'They are'} left out; sending again."))
+                    iteration -= 1
+                    continue
                 if kind == "overflow" and not overflow_compacted:
                     # The server rejected the prompt as too long (the estimate was
                     # low, or a tool result was huge): compact once and send again.
@@ -2619,6 +2667,7 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
                 self.event_queue.put(ErrorEvent(f"{self.client.provider_name} error: {e}"))
                 return "error"
             server_retries = 0
+            self._ok_images |= self._sent_images   # the server read these
 
             # response is a normalized ChatResponse — the adapter has already mapped
             # its provider's wire format onto this shape.
@@ -3104,6 +3153,8 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
                 if not shown:
                     self.event_queue.put(ToolResultEvent(
                         name, attach_mod.summarize(result) if name == "view_image" else result))
+                if name == "view_image" and (shown_imgs := attach_mod.images_in(result)):
+                    self.event_queue.put(ImageEvent(shown_imgs))   # the picture, in the chat
                 if name in NET_TOOL_NAMES:
                     self.emit_status()        # the page cache changed: refresh the NET popover
                 self.logger.log_tool_result(self.mode, self.client.model, name, len(result))
@@ -4055,6 +4106,7 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
         if self.plan_phase == "executing" and self.mode == "plan":
             self.mode = "coding"   # sessions from before plans ran in coding mode
         self._reset_plan_state()     # the drafts and counters were the other session's
+        self._reset_images()
         self.take_steer()            # so were messages queued for its turn
         self.input_history.clear()
         self.input_history.extend(data.get("input_history", []))
@@ -4092,6 +4144,7 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
         with self._steer_lock:
             self._steer.append(text)
         self.event_queue.put(ChatEvent("system", "Queued — the model sees it after the current step."))
+        self._note_unseen_images(text)
 
     def take_steer(self) -> list[str]:
         """The queued messages, and an empty queue."""
@@ -4112,6 +4165,23 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
         self._resume_note = ""
         self._plan_heuristics, self._plan_refused = {}, 0
 
+    def _attached_names(self) -> tuple:
+        """Names of the images in the user's messages, newest first."""
+        names: list[str] = []
+        for m in reversed(self.messages):
+            if m.get("role") == "user" and not is_note(m):
+                names += [i["name"] for i in attach_mod.images_in(content_text(m)) if i["name"] not in names]
+        return tuple(names)
+
+    def _reset_images(self) -> None:
+        """A new, cleared or loaded conversation: files queued with /attach were
+        meant for the old one, and what the server could read is asked again."""
+        if self.pending_attachments:
+            self.pending_attachments = []
+            self.emit_status()
+        self._bad_images, self._ok_images = set(), set()
+        self._sent_images, self._sent_names = set(), {}
+
     def clear_conversation(self) -> str:
         """/clear: drop the conversation and everything carried from it, keeping
         the session's settings.  The saved copy goes too: a cleared session left
@@ -4123,6 +4193,7 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
         note = self.cancel_plan() if self.plan is not None else ""
         self.plan_kind = "normal"
         self._reset_plan_state()
+        self._reset_images()
         self.messages = [self.messages[0]]
         self.compacted = []
         self.summary_state = new_summary_state()
@@ -4155,6 +4226,7 @@ class Harness(CompactionMixin, PlanRunnerMixin, StoryRunnerMixin, MCPMixin, Expl
         self.plan_phase = "investigating"
         self.plan_kind = "normal"
         self._reset_plan_state()
+        self._reset_images()
         self.momo_lines = []
         self._momo_recap_turn = 0
         self.title = ""

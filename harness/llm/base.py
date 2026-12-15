@@ -152,6 +152,7 @@ class LLMClient(ABC):
         have been relaunched."""
         self.__dict__.get("_think_caps", {}).clear()
         self.__dict__.get("_vision", {}).clear()
+        self.__dict__.pop("_probe_cache", None)     # an adapter's shared probe response
 
     def supports_vision(self) -> bool | None:
         """Whether the served model reads images: True, False, or None when the

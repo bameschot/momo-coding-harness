@@ -53,7 +53,7 @@ def read_text(path: str, workdir: Path, *, refuse_binary: bool = False) -> tuple
         return f"ERROR: {e}"
     if refuse_binary and (img := sniff_image(raw)) is not None:
         return (f"ERROR: {path} is a {img[0].upper()} image ({img[1]}×{img[2]}), not text — "
-                f"view_image shows it to you if you can read images")
+                f"view_image shows it in the chat (and to you, if you can read images)")
     if refuse_binary and b"\x00" in raw[:BINARY_SNIFF_BYTES]:
         return (f"ERROR: {path} is a binary file ({len(raw):,} bytes), not text — "
                 f"file_info shows its size and type")

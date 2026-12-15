@@ -504,9 +504,14 @@ class WebServer:
                     if data is None:
                         self._send(HTTPStatus.NOT_FOUND, b"Not found\n")
                     else:
-                        # Content-addressed: a ref's bytes never change.
+                        # Content-addressed: a ref's bytes never change.  An SVG can hold
+                        # scripts: sandboxed, so one opened in its own tab can't run them
+                        # on this origin (an <img> never runs them anyway).
+                        extra = ({"Content-Security-Policy":
+                                  "default-src 'none'; style-src 'unsafe-inline'; sandbox"}
+                                 if attach_mod.is_svg_ref(ref) else None)
                         self._send(HTTPStatus.OK, data, attach_mod.IMAGE_MIME[ref.rsplit(".", 1)[1]],
-                                   cache="private, max-age=31536000, immutable")
+                                   headers=extra, cache="private, max-age=31536000, immutable")
                 elif path == "/api/files/search":
                     self._json({"results": fuzzy_search(workspace_files(h.workdir), arg("q"))})
                 elif path == "/api/complete":
@@ -560,7 +565,7 @@ class WebServer:
                                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
                         return
                     data = target.read_bytes()
-                    ext = attach_mod.extract(target.name, data)
+                    ext = attach_mod.extract(target.name, data, web.controller.harness.image_prep)
                 except OSError as e:
                     self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
                     return
@@ -769,10 +774,11 @@ class WebServer:
                     self._json({"error": f"file too large (max {attach_mod.MAX_UPLOAD_BYTES // 1_000_000} MB)"},
                                HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
                     return
-                name = unquote(self.headers.get("X-Filename") or "file").replace("/", "_").replace("\\", "_")[:200]
+                name = attach_mod.one_line(
+                    unquote(self.headers.get("X-Filename") or "file").replace("/", "_").replace("\\", "_"))[:200]
                 data = self.rfile.read(length)
                 try:
-                    ext = attach_mod.extract(name, data)
+                    ext = attach_mod.extract(name, data, web.controller.harness.image_prep)
                 except attach_mod.AttachmentError as e:
                     self._json({"error": str(e)}, HTTPStatus.UNPROCESSABLE_ENTITY)
                     return

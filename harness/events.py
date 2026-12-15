@@ -36,6 +36,12 @@ class ToolResultEvent:
     result: str
 
 @dataclass
+class ImageEvent:
+    """Pictures a tool showed (view_image): [{name, ref, width, height}], for
+    frontends that can display them (the web UI fetches /api/image?ref=)."""
+    images: list
+
+@dataclass
 class StatusEvent:
     mode: str
     model: str
@@ -59,6 +65,7 @@ class StatusEvent:
     think_repeat: bool = True     # /think-budget repeat: stop reasoning that repeats itself
     reply_repeat: bool = True     # /think-budget reply-repeat: stop reply text that loops
     progress_note: bool = True    # /progress-note: note after many calls that changed nothing
+    image_prep: bool = True       # /image-prep: scale/convert images before they are stored
     plan_questions: bool = True   # /plan questions: refuse a first create_plan made before any question
     undo_max: int = 20            # /undo-max: file checkpoints kept (0 = no cap)
     loop_guard: int = 3           # /loop-guard: repeats that make a loop (0 = off)

@@ -334,6 +334,24 @@ def _progress_note(harness: Harness, arg: str) -> CommandResult:
     return CommandResult(handled=True, output=_state())
 
 
+def _image_prep(harness: Harness, arg: str) -> CommandResult:
+    """/image-prep [on|off]"""
+    def _state() -> str:
+        if not harness.image_prep:
+            return ("image prep: off — images are stored and sent exactly as they are "
+                    "(full size, as rotated in the file, WebP as WebP)")
+        return ("image prep: on — images are scaled to 1568 px on the longer edge, turned "
+                "upright and WebP becomes PNG before they are stored (the web UI does it in "
+                "the browser; /attach, --attach and view_image need Pillow for it)")
+    words = arg.lower().split()
+    if not words:
+        return CommandResult(handled=True, output=_state())
+    if len(words) > 1 or _set(harness, "image_prep", words[0]):
+        return CommandResult(handled=True, output="ERROR: usage: /image-prep [on|off]")
+    harness.emit_status()
+    return CommandResult(handled=True, output=_state())
+
+
 def _uptime(started: float | None) -> str:
     """How long a background command has run: 45s, 12m, 3h05m."""
     if started is None:
@@ -793,7 +811,7 @@ def _attach(harness: Harness, arg: str) -> str:
     try:
         if path.stat().st_size > attach_mod.MAX_UPLOAD_BYTES:
             return f"ERROR: {raw} is too large (max {attach_mod.MAX_UPLOAD_BYTES // 1_000_000} MB)"
-        ext = attach_mod.extract(path.name, path.read_bytes())
+        ext = attach_mod.extract(path.name, path.read_bytes(), harness.image_prep)
     except FileNotFoundError:
         return f"ERROR: file not found: {raw}"
     except IsADirectoryError:
@@ -1252,6 +1270,9 @@ def handle(line: str, harness: Harness) -> CommandResult:
 
     if cmd == "/progress-note":
         return _progress_note(harness, arg)
+
+    if cmd == "/image-prep":
+        return _image_prep(harness, arg)
 
     if cmd == "/max-output-tokens":
         def _cap() -> str:
@@ -1846,7 +1867,7 @@ def render_markdown(messages: list[dict], full: bool = False,
                 parts.append(f"**Assistant:**\n\n{content}")
         elif role == "tool":
             name = m.get("name", "tool")
-            parts.append(f"**Tool result ({name}):**\n\n{_fence(content)}")
+            parts.append(f"**Tool result ({name}):**\n\n{_fence(_no_refs(content))}")
     return "\n\n---\n\n".join(parts) + "\n"
 
 
@@ -1877,7 +1898,7 @@ def _render_full_message(m: dict) -> str | None:
     if role == "user":
         return f"**You:**\n\n{_no_refs(content)}"
     if role == "tool":
-        return f"**Tool result ({m.get('name', 'tool')}):**\n\n{_fence(content)}"
+        return f"**Tool result ({m.get('name', 'tool')}):**\n\n{_fence(_no_refs(content))}"
     if role == "assistant":
         out = [f"**Assistant:**\n\n{content}"] if content else []
         for c in (_mask_messages([m])[0].get("tool_calls") or []):
@@ -2101,6 +2122,7 @@ Available commands:
   /unload-skill <name> Remove a skill from the system prompt
   /sessions           List recent sessions with mode, model and title
   /attach [<path>|clear]  Queue a text, PDF or image file for your next message (no path: list the queue)
+  /image-prep [on|off]  Scale, turn upright and convert images before they are sent (default on)
   /title [text|auto]  Show or set the session title (auto = let the model name it)
   /session-titles on|off  Model-generated session titles, refreshed when idle (default on)
   /export [filename]  Export conversation to a Markdown file

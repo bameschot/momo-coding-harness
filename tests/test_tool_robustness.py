@@ -242,6 +242,7 @@ class HarnessDispatch(Base):
             search_sources = None
             edit_features = frozenset()
             cavecat = "off"
+            image_prep = True
             checkpoints = None
             _cancel = threading.Event()
 

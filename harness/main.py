@@ -176,7 +176,7 @@ def main():
     # workspace's last session (session.restore_target); --fresh reopens nothing.
     # A -p run starts a new session unless --continue or --session says otherwise.
     if one_shot:
-        prompt = _headless_prompt(args.prompt, parser, args.attach)
+        prompt = _headless_prompt(args.prompt, parser, args.attach, _image_prep(args, parser))
         if args.session:
             last, remembered = session_mod.find_session(args.session), None
             if last is None:
@@ -200,6 +200,7 @@ def main():
         harness = Harness(host=host, model=model, workdir=workdir, provider=provider)
     except ValueError as e:        # an unusable --host (or saved provider)
         parser.error(str(e))
+    session_mod.prune_images_soon()   # pictures no saved session uses any more
 
     def _thread_crash(hook_args):
         # Any thread's uncaught exception: into the session log, never onto the
@@ -400,30 +401,44 @@ def _stdin_to_attach() -> str | None:
     return stdin.read()
 
 
-def _attach_files(paths: list[str], parser: argparse.ArgumentParser) -> list[dict]:
+def _image_prep(args: argparse.Namespace, parser: argparse.ArgumentParser) -> bool:
+    """/image-prep for --attach, read before the Harness exists: the flag, else
+    the saved setting, else on (as settings.apply resolves it later)."""
+    if args.image_prep is not None:
+        value, err = settings_mod.parse("image_prep", args.image_prep)
+        if value is None:
+            parser.error(f"--image-prep: {err}")
+        return value
+    value, _ = settings_mod.parse("image_prep", session_mod.load_prefs().get("image_prep", True))
+    return True if value is None else value
+
+
+def _attach_files(paths: list[str], parser: argparse.ArgumentParser,
+                  prepare: bool = True) -> list[dict]:
     """--attach PATH...: each file as compose() takes it (text, PDF text or a
-    stored image); a file that can't be attached stops the run."""
+    stored image, prepared per /image-prep); a file that can't be attached
+    stops the run."""
     out = []
     for raw in paths:
         path = Path(raw).expanduser()
         try:
             if path.stat().st_size > attach_mod.MAX_UPLOAD_BYTES:
                 parser.error(f"--attach {raw}: too large (max {attach_mod.MAX_UPLOAD_BYTES // 1_000_000} MB)")
-            out.append(attach_mod.extract(path.name, path.read_bytes()).attachment())
+            out.append(attach_mod.extract(path.name, path.read_bytes(), prepare).attachment())
         except (OSError, attach_mod.AttachmentError) as e:
             parser.error(f"--attach {raw}: {e}")
     return out
 
 
 def _headless_prompt(text: str, parser: argparse.ArgumentParser,
-                     attach: list[str] | None = None) -> str:
+                     attach: list[str] | None = None, prepare: bool = True) -> str:
     """The -p prompt: TEXT, stdin for '-', or TEXT with piped stdin attached
     (`pytest 2>&1 | momo -p "why does this fail?"`), plus any --attach files."""
-    files = _attach_files(attach or [], parser)
+    files = _attach_files(attach or [], parser, prepare)
     try:
         if text == "-":
             piped = sys.stdin.read() if sys.stdin is not None else ""
-            if not piped.strip():
+            if not piped.strip() and not files:
                 parser.error("-p -: stdin is empty")
             return attach_mod.compose(piped, files) if files else piped
         piped = _stdin_to_attach()

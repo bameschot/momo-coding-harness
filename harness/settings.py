@@ -170,6 +170,10 @@ SETTINGS: tuple[Setting, ...] = (
     S("reply_repeat", "reply_repeat", on_off, "--reply-repeat", "onoff",
       help="stop a streamed reply whose text keeps repeating itself and ask the "
            "model to act (default: last /think-budget reply-repeat setting, else on)"),
+    S("image_prep", "image_prep", on_off, "--image-prep", "onoff",
+      help="scale attached and viewed images down to 1568 px, turn photos upright and "
+           "convert WebP to PNG before they are stored and sent (default: last "
+           "/image-prep setting, else on)"),
     S("progress_note", "progress_note", on_off, "--progress-note", "onoff",
       help="note to the model after many tool calls in a row with no change, "
            "question or plan (default: last /progress-note setting, else on)"),

@@ -16,6 +16,7 @@ import base64
 import hashlib
 import io
 import logging
+import os
 import re
 import struct
 from dataclasses import dataclass
@@ -31,9 +32,15 @@ _ATTACH_CLOSE = "\n</attachment>"
 
 MAX_IMAGE_BYTES = 20_000_000    # an image kept in the store
 MAX_IMAGE_EDGE = 1568           # longer edges are scaled down when Pillow is installed
-IMAGE_EXTS = ("png", "jpg", "gif", "webp")
-IMAGE_MIME = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
-_REF = r"[0-9a-f]{32}\.(?:png|jpg|gif|webp)"
+IMAGE_EXTS = ("png", "jpg", "gif", "webp", "svg")
+IMAGE_MIME = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp",
+              "svg": "image/svg+xml"}
+# SVG is kept to show the user (view_image); vision models take raster images
+# only, so an SVG is never sent as a picture.
+_REF = r"[0-9a-f]{32}\.(?:png|jpg|gif|webp|svg)"
+_SVG_HEAD = re.compile(r"\A\s*(?:<\?xml[^>]*>\s*)?(?:(?:<!--.*?-->|<!DOCTYPE[^>]*>)\s*)*<svg[\s>/]",
+                       re.S | re.I)
+_SVG_TAG = re.compile(r"<svg\b[^>]*>", re.S | re.I)
 REF_RE = re.compile(rf"^{_REF}$")
 _IMAGE_TAG = re.compile(rf'<image name="([^"]*)" ref="({_REF})" width="(\d+)" height="(\d+)"/>')
 
@@ -67,13 +74,13 @@ class Extracted:
         return {"name": self.name, "text": self.text}
 
 
-def extract(name: str, data: bytes) -> Extracted:
-    """Convert raw file bytes to text, or store an image; raise AttachmentError
-    when neither works."""
+def extract(name: str, data: bytes, prepare: bool = True) -> Extracted:
+    """Convert raw file bytes to text, or store an image (`prepare`: see
+    store_image); raise AttachmentError when neither works."""
     if not data:
         raise AttachmentError(f"{name} is empty")
     if sniff_image(data) is not None:
-        img = store_image(name, data)
+        img = store_image(name, data, prepare)
         return Extracted(name=name, text="", kind="image", ref=img["ref"],
                          width=img["width"], height=img["height"])
     if name.lower().endswith(".pdf") or data[:5] == b"%PDF-":
@@ -190,51 +197,145 @@ def _jpeg_size(data: bytes) -> tuple[str, int, int] | None:
     return None
 
 
+def sniff_svg(data: bytes) -> tuple[int, int] | None:
+    """(width, height) of an SVG document, from its width/height attributes or
+    its viewBox (0 when it gives neither); None when the bytes are not an SVG."""
+    head = data[:8192].decode("utf-8", errors="ignore").lstrip("\ufeff")
+    if not _SVG_HEAD.match(head):
+        return None
+    tag = _SVG_TAG.search(head)
+    attrs = tag.group(0) if tag else ""
+
+    def num(attr: str) -> int:
+        m = re.search(rf'\b{attr}\s*=\s*["\']\s*([\d.]+)\s*(?:px)?\s*["\']', attrs)
+        return int(float(m.group(1))) if m else 0
+
+    w, h = num("width"), num("height")
+    if not (w and h):
+        vb = re.search(r'\bviewBox\s*=\s*["\']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)', attrs)
+        if vb:
+            w, h = int(float(vb.group(1))), int(float(vb.group(2)))
+    return w, h
+
+
+def is_svg_ref(ref: str) -> bool:
+    return ref.endswith(".svg")
+
+
 def image_dir() -> Path:
     return momo_home() / "images"
 
 
-def _downscale(data: bytes, ext: str) -> tuple[bytes, str]:
-    """An image whose longer edge is at most MAX_IMAGE_EDGE, when Pillow is
-    installed (vision models scale down anyway; this saves upload and memory).
-    Without Pillow, or if it fails, the bytes are kept as they are."""
+def _normalize(data: bytes, ext: str) -> tuple[bytes, str]:
+    """With Pillow installed: the picture upright (a phone photo's EXIF
+    rotation applied, which model servers ignore), WebP as PNG (llama.cpp's
+    decoder can't read WebP), and no edge longer than MAX_IMAGE_EDGE.  The
+    bytes are kept as they are when none of that applies, without Pillow, or
+    if it fails."""
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError:
         return data, ext
     try:
         with Image.open(io.BytesIO(data)) as im:
-            if max(im.size) <= MAX_IMAGE_EDGE:
+            rotated = im.getexif().get(0x0112, 1) not in (None, 1)   # Orientation
+            big = max(im.size) > MAX_IMAGE_EDGE
+            if not (rotated or big or ext == "webp"):
                 return data, ext
-            im.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE))
+            out_im = ImageOps.exif_transpose(im) if rotated else im
+            if big:
+                out_im = out_im.copy() if out_im is im else out_im
+                out_im.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE))
             out = io.BytesIO()
             if ext == "jpg":
-                im.convert("RGB").save(out, "JPEG", quality=90)
-            else:                       # a GIF keeps its first frame, as a PNG
-                im.save(out, "WEBP" if ext == "webp" else "PNG")
-                ext = "webp" if ext == "webp" else "png"
+                out_im.convert("RGB").save(out, "JPEG", quality=90)
+            else:                       # a GIF keeps its first frame
+                out_im.save(out, "PNG")
+                ext = "png"
             return out.getvalue(), ext
     except Exception:
         return data, ext
 
 
-def store_image(name: str, data: bytes) -> dict:
+def store_image(name: str, data: bytes, prepare: bool = True) -> dict:
     """Keep an image in the store: {name, ref, width, height}.  The ref is a
-    hash of the bytes, so the same picture is stored once."""
-    info = sniff_image(data)
-    if info is None:
+    hash of the bytes, so the same picture is stored once.  `prepare`
+    (/image-prep): scale, turn upright and convert it first (_normalize);
+    off: store the bytes as they are."""
+    if sniff_image(data) is None:
         raise AttachmentError(f"{name} is not a PNG, JPEG, GIF or WebP image")
-    if len(data) > MAX_IMAGE_BYTES:
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise AttachmentError(f"{name} is too large ({len(data) / 1e6:.1f} MB, "
+                              f"max {MAX_UPLOAD_BYTES // 1_000_000} MB)")
+    ext = sniff_image(data)[0]
+    if prepare:
+        data, ext = _normalize(data, ext)
+    if len(data) > MAX_IMAGE_BYTES:     # checked after scaling down, which may fix it
+        hint = ("with Pillow installed large pictures are scaled down" if prepare
+                else "/image-prep on scales large pictures down, with Pillow installed")
         raise AttachmentError(f"{name} is too large for an image ({len(data) / 1e6:.1f} MB, "
-                              f"max {MAX_IMAGE_BYTES // 1_000_000} MB)")
-    data, ext = _downscale(data, info[0])
-    _, w, h = sniff_image(data) or info
+                              f"max {MAX_IMAGE_BYTES // 1_000_000} MB; {hint})")
+    _, w, h = sniff_image(data)
+    return {"name": one_line(name), "ref": _put(data, ext), "width": w, "height": h}
+
+
+def store_svg(name: str, data: bytes) -> dict:
+    """Keep an SVG in the store, to show the user: {name, ref, width, height}."""
+    size = sniff_svg(data)
+    if size is None:
+        raise AttachmentError(f"{name} is not an SVG image")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise AttachmentError(f"{name} is too large for an image ({len(data) / 1e6:.1f} MB)")
+    return {"name": one_line(name), "ref": _put(data, "svg"), "width": size[0], "height": size[1]}
+
+
+def _put(data: bytes, ext: str) -> str:
+    """Write bytes to the store under a hash of them; the ref."""
     ref = f"{hashlib.sha256(data).hexdigest()[:32]}.{ext}"
     path = image_dir() / ref
-    if not path.exists():
+    if path.exists():
+        try:
+            os.utime(path)          # in use again: prune_images' grace period restarts
+        except OSError:
+            pass
+    else:
         from .session import atomic_write
         atomic_write(path, data, private_dir=True)
-    return {"name": name, "ref": ref, "width": w, "height": h}
+    return ref
+
+
+_PRUNE_GRACE_S = 24 * 3600    # an image younger than this is kept: a chip may not be sent yet
+_REF_IN_TEXT = re.compile(_REF)
+
+
+def prune_images(session_files: list[Path], keep: set[str] = frozenset()) -> int:
+    """Delete stored images no saved session refers to (their files are
+    searched as text, compacted history included) and that are older than a
+    day; `keep` adds refs in use now.  Returns how many were deleted."""
+    folder = image_dir()
+    try:
+        stored = [f for f in folder.iterdir() if REF_RE.match(f.name)]
+    except OSError:
+        return 0
+    if not stored:
+        return 0
+    used = set(keep)
+    for path in session_files:
+        try:
+            used.update(_REF_IN_TEXT.findall(path.read_text(encoding="utf-8", errors="ignore")))
+        except OSError:
+            return 0        # unsure what is in use: delete nothing
+    import time
+    cutoff = time.time() - _PRUNE_GRACE_S
+    gone = 0
+    for f in stored:
+        try:
+            if f.name not in used and f.stat().st_mtime < cutoff:
+                f.unlink()
+                gone += 1
+        except OSError:
+            pass
+    return gone
 
 
 def load_image(ref: str) -> bytes | None:
@@ -251,7 +352,12 @@ def stored_image(name: str, ref: str) -> dict | None:
     """{name, ref, width, height} for an image already in the store (its size
     read from the file, not taken from a client); None when there is none."""
     data = load_image(ref)
-    info = sniff_image(data) if data is not None else None
+    if data is None:
+        return None
+    if is_svg_ref(ref):
+        size = sniff_svg(data)
+        return None if size is None else {"name": name, "ref": ref, "width": size[0], "height": size[1]}
+    info = sniff_image(data)
     if info is None:
         return None
     return {"name": name, "ref": ref, "width": info[1], "height": info[2]}
@@ -268,8 +374,14 @@ def image_tokens(width: int, height: int) -> int:
     return max(256, min(1600, int(width) * int(height) // 750))
 
 
+def one_line(name: str) -> str:
+    """A file name as one line: a newline (an upload's own name may hold one)
+    would break the '🖼 name (W×H)' line frontends match."""
+    return " ".join(str(name).split()) or "image"
+
+
 def image_marker(img: dict) -> str:
-    return (f'<image name="{_attr(str(img.get("name") or "image"))}" ref="{img["ref"]}" '
+    return (f'<image name="{_attr(one_line(img.get("name") or "image"))}" ref="{img["ref"]}" '
             f'width="{int(img.get("width") or 0)}" height="{int(img.get("height") or 0)}"/>')
 
 
@@ -278,16 +390,27 @@ def images_in(text: str) -> list[dict]:
     return [p for p in _parse(text or "") if isinstance(p, dict) and "ref" in p]
 
 
-def expand(text: str, send: bool, why: str = "") -> tuple[str, list[dict]]:
+def sendable(img: dict) -> bool:
+    """Whether a marker's image can go to a vision model (SVG cannot)."""
+    return not is_svg_ref(img["ref"])
+
+
+def expand(text: str, send: bool, why: str = "",
+           skip: set | frozenset = frozenset()) -> tuple[str, list[dict]]:
     """A message for the model: each image marker becomes "[image: name]" and,
     with `send`, its image is returned to go along ({name, ref, ext, data:
-    base64}).  Without `send` (or when the file is gone) the line says why the
-    picture is not there."""
+    base64}).  Without `send` (or when the file is gone, or its ref is in
+    `skip`: the server could not read it) the line says why the picture is not
+    there."""
     out: list[str] = []
     images: list[dict] = []
     for p in _parse(text or ""):
         if isinstance(p, str):
             out.append(p)
+        elif "ref" in p and is_svg_ref(p["ref"]):
+            out.append(f"[image: {p['name']} — an SVG, shown to the user; read_file reads its source]")
+        elif "ref" in p and p["ref"] in skip:
+            out.append(f"[image: {p['name']} — the model server could not read it]")
         elif "ref" in p:
             data = image_b64(p["ref"]) if send else None
             if data is not None:

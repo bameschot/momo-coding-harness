@@ -263,4 +263,19 @@ def delete_sessions(names: list[str], current: str | None) -> tuple[list[str], l
             continue
         (session_dir() / f"{name}.log").unlink(missing_ok=True)
         deleted.append(name)
+    if deleted:
+        prune_images_soon()     # pictures only those sessions used
     return deleted, skipped
+
+
+def prune_images_soon() -> None:
+    """Delete stored images no saved session uses, in a background thread
+    (it reads every session file)."""
+    from . import attachments
+
+    def run():
+        try:
+            attachments.prune_images(sorted(session_dir().glob("*.json")))
+        except Exception:
+            pass
+    threading.Thread(target=run, daemon=True, name="momo-image-prune").start()

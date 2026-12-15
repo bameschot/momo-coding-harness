@@ -110,12 +110,24 @@ class OllamaClient(LLMClient):
             out.append(w)
         return out
 
+    def _show(self) -> dict:
+        """POST /api/show for the model, reused for 5 s: the thinking and
+        vision probes run back to back and need one answer, not two."""
+        import time
+        now = time.monotonic()
+        cached = self.__dict__.get("_probe_cache")
+        if cached and now - cached[0] < 5 and cached[1] == (self.host, self.model):
+            return cached[2]
+        info = self._client.request_json("POST", "/api/show", {"model": self.model})
+        self._probe_cache = (now, (self.host, self.model), info)
+        return info
+
     def _probe_thinking(self) -> ThinkingCaps:
         """/api/show: the `thinking` capability says `think` is accepted; effort
         words only where the template reads .ThinkLevel (gpt-oss), which also
         can't be told not to think."""
         try:
-            info = self._client.request_json("POST", "/api/show", {"model": self.model})
+            info = self._show()
         except Exception:
             return ThinkingCaps()
         capabilities = info.get("capabilities")
@@ -131,7 +143,7 @@ class OllamaClient(LLMClient):
     def _probe_vision(self) -> bool | None:
         """/api/show lists "vision" in the capabilities of a model that reads images."""
         try:
-            capabilities = self._client.request_json("POST", "/api/show", {"model": self.model}).get("capabilities")
+            capabilities = self._show().get("capabilities")
         except Exception:
             return None
         return "vision" in capabilities if isinstance(capabilities, list) else None

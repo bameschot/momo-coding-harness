@@ -611,8 +611,13 @@ body.wide #transcript > *, body.wide #composer > * { max-width: none; }
 
 /* 🖼 images inside sent messages, and an image file's preview */
 .msg.user .img-thumb { display: inline-block; margin: 4px 0; }
+.msg.shown-images { display: flex; flex-wrap: wrap; gap: 10px; }
+.msg.shown-images figure { margin: 0; display: flex; flex-direction: column; gap: 4px; }
+.msg.shown-images figcaption { font: var(--fs-sm) var(--mono); color: var(--muted); }
+.msg.shown-images .img-thumb img { display: block; max-width: min(480px, 100%); max-height: 360px; border-radius: var(--r-sm); border: 1px solid var(--border); background: #fff; }
 .msg.user .img-thumb img { display: block; max-width: min(320px, 100%); max-height: 240px; border-radius: var(--r-sm); border: 1px solid var(--border); }
 .preview-image { flex: 1; overflow: auto; padding: 12px; }
+.preview-md .preview-svg { display: block; max-width: 100%; height: auto; background: #fff; border-radius: var(--r-sm); border: 1px solid var(--border); }
 .preview-image img { display: block; max-width: 100%; height: auto; border-radius: var(--r-sm); border: 1px solid var(--border); background: var(--surface-2); }
 
 .drop-hint {

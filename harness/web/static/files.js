@@ -85,14 +85,21 @@ async function openPreview(rel) {
   all.textContent = `Show all ${lines.toLocaleString("en-US")} lines`;
   all.onclick = () => { renderPreviewCode(f, rel, f.text); all.hidden = true; };
   const isMd = f.kind !== "pdf" && /\.(md|markdown|mdx)$/i.test(rel);
-  $("#preview-render").hidden = !isMd;
+  // An SVG shows as a picture: an <img> of a data URL never runs its scripts.
+  const isSvg = f.kind === "text" && /\.svg$/i.test(rel) && /<svg[\s>]/i.test(f.text);
+  $("#preview-render").hidden = !(isMd || isSvg);
   const md = $(".preview-md");
   md.replaceChildren();
   if (isMd) {
     md.innerHTML = renderMarkdown(f.text);
     addCopyButtons(md);
+  } else if (isSvg) {
+    const im = el("img", "preview-svg");
+    im.alt = rel;
+    im.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(f.text)}`;
+    md.append(im);
   }
-  setPreviewRendered(isMd && loadJSON("momo.previewRendered", true));
+  setPreviewRendered((isMd || isSvg) && loadJSON("momo.previewRendered", true));
   return true;
 }
 function renderPreviewCode(f, rel, text) {

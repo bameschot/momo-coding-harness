@@ -219,6 +219,7 @@ function renderKind(ev) {
     case "think": return renderThink(ev.text);
     case "tool_call": return renderToolCall(ev.name, ev.args);
     case "tool_result": return renderToolResult(ev.name, ev.result);
+    case "image": return renderShownImages(ev.images || []);
     case "diff": return renderDiff(ev);
     case "ask_user": return renderAsk(ev.question, ev.options);
     case "done": return renderTurnMeta(ev);
@@ -268,6 +269,20 @@ function imageThumb(img, cls = "img-thumb") {
   return a;
 }
 
+// Pictures a tool showed (view_image): out of the collapsible tool group, so
+// they stay in sight.
+function renderShownImages(images) {
+  if (!images.length) return null;
+  const wrap = el("div", "msg shown-images");
+  for (const img of images) {
+    const fig = el("figure");
+    const cap = el("figcaption", "", `${img.name}${img.width ? ` · ${img.width}×${img.height}` : ""}`);
+    fig.append(imageThumb(img), cap);
+    wrap.append(fig);
+  }
+  return wrap;
+}
+
 function renderUser(text, images = []) {
   const wasAnswer = !!openAsk;
   if (openAsk) { markAnswered(openAsk, text); openAsk = null; }
@@ -284,8 +299,8 @@ function renderUser(text, images = []) {
       const chip = el("span", "att-line");
       chip.append(icon("paperclip", "icon sm"), line.slice(3));
       bubble.append(chip);
-    } else if (line.startsWith("🖼 ") && images[img]) {
-      bubble.append(imageThumb(images[img++]));
+    } else if (images[img] && line === `🖼 ${images[img].name} (${images[img].width}×${images[img].height})`) {
+      bubble.append(imageThumb(images[img++]));   // exactly the summary line, not typed text
     } else bubble.append(line);
   });
   wrap.append(bubble);
@@ -1453,17 +1468,49 @@ function uploadName(file) {
   return file.name || "pasted.txt";
 }
 
+// Pictures are prepared here, where decoding is free: a photo is scaled to
+// IMAGE_MAX_EDGE on its longer edge (vision models scale down anyway; a phone
+// photo would otherwise ride along at several MB on every request), turned
+// upright from its EXIF rotation, and WebP becomes PNG (llama.cpp can't decode
+// WebP).  Anything that can't be decoded goes up as it is.
+const IMAGE_MAX_EDGE = 1568;
+async function prepareImage(file, name) {
+  if (status.image_prep === false) return { body: file, name };   // /image-prep off
+  if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) return { body: file, name };
+  let bmp;
+  try { bmp = await createImageBitmap(file, { imageOrientation: "from-image" }); }
+  catch { return { body: file, name }; }
+  try {
+    const scale = Math.min(1, IMAGE_MAX_EDGE / Math.max(bmp.width, bmp.height));
+    const webp = file.type === "image/webp";
+    if (scale === 1 && !webp) return { body: file, name };    // fine as it is (a GIF keeps its frames)
+    const w = Math.max(1, Math.round(bmp.width * scale)), h = Math.max(1, Math.round(bmp.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    canvas.getContext("2d").drawImage(bmp, 0, 0, w, h);
+    const type = file.type === "image/jpeg" ? "image/jpeg" : "image/png";   // PNG keeps transparency
+    const blob = await new Promise((done) => canvas.toBlob(done, type, 0.9));
+    if (!blob) return { body: file, name };
+    return { body: blob, name: webp ? name.replace(/\.webp$/i, "") + ".png" : name };
+  } finally {
+    bmp.close();
+  }
+}
+
 async function uploadOne(file) {
   const a = { id: ++attSeq, name: uploadName(file), status: "loading" };
   attachments.push(a);
   renderChips();
   try {
+    const prepared = await prepareImage(file, a.name);
+    a.name = prepared.name;
     const max = state?.max_upload;  // the server enforces it too; this saves the upload
-    if (max && file.size > max) throw new Error(`too large (max ${max / 1e6} MB)`);
+    if (max && prepared.body.size > max) throw new Error(`too large (max ${max / 1e6} MB)`);
     const r = await fetch("api/upload", {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(a.name) },
-      body: file,
+      body: prepared.body,
     });
     const j = await r.json().catch(() => ({ error: `upload failed (${r.status})` }));
     if (!r.ok) throw new Error(j.error || `upload failed (${r.status})`);

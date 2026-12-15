@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 from . import attachments as attach_mod
 from .commands import mask_token, handle as handle_command
-from .events import (BusyEvent, ChatEvent, CompanionEvent, ErrorEvent, ThinkEvent, ToolCallEvent,
+from .events import (BusyEvent, ChatEvent, CompanionEvent, ErrorEvent, ImageEvent, ThinkEvent, ToolCallEvent,
                      ToolResultEvent, UserEvent)
 from .harness import Harness, is_note
 from .llm import make_client
@@ -111,6 +111,8 @@ def transcript_events(messages: list[dict]) -> list[Any]:
             name = call_id_to_name.get(cid) or msg.get("name") or ""
             events.append(ToolResultEvent(
                 name, attach_mod.summarize(content) if name == "view_image" else content))
+            if name == "view_image" and (shown := attach_mod.images_in(content)):
+                events.append(ImageEvent(shown))
     # A saved session doesn't record when things happened: no time beats the
     # time of loading (EventBus.put would stamp it).
     for ev in events:

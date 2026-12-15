@@ -25,7 +25,7 @@ pip install -r requirements.txt
 |---|---|---|
 | `tree-sitter` + grammar wheels | Code navigation tools and the code index | Those tools are not offered |
 | `pypdf` | PDF attachments in the web UI | PDFs are rejected; text files still work |
-| `Pillow` (not in `requirements.txt`) | Scales attached images down to 1568 px on the longer edge before they are stored and sent | Images are sent at their own size |
+| `Pillow` (not in `requirements.txt`) | For `view_image`, `/attach` and `--attach`: scales images down to 1568 px on the longer edge, turns phone photos upright, converts WebP to PNG (the web UI does this in the browser) | Those images are sent as they are |
 
 `--web-tls auto` additionally uses the `openssl` command, which macOS and Linux ship.
 
@@ -61,6 +61,7 @@ Options:
 | `--think-repeat` | last `/think-budget repeat`, else `on` | `on`: stop streamed reasoning that keeps repeating itself; `off`. See [Reasoning watch](#reasoning-watch) |
 | `--reply-repeat` | last `/think-budget reply-repeat`, else `on` | `on`: stop a streamed reply whose text keeps repeating itself; `off`. See [Reasoning watch](#reasoning-watch) |
 | `--session-titles` / `--no-session-titles` | last `/session-titles`, else on | Let the model title the session while you're idle |
+| `--image-prep` | last `/image-prep`, else `on` | Shrink, turn upright and convert images before they are stored and sent, or `off` to send them as they are. See [Images](#images) |
 | `--progress-note` | last `/progress-note`, else `on` | A note to the model after many tool calls in a row that changed nothing, or `off`. See [Progress note](#progress-note) |
 | `--plan-questions` | last `/plan questions`, else `on` | Plan mode: a first `create_plan` made before any question to you is sent back once, or `off`. See [Ask before planning](#2-ask-before-planning) |
 | `--loop-guard` | last `/loop-guard`, else `3` | Repeats of one tool call (or one error) that count as a loop, or `off`. See [Loop guard](#loop-guard) |
@@ -395,12 +396,16 @@ In the TUI, `/attach <path>` queues a file (text, PDF or image; relative to the 
 
 ### Images
 
-Pictures reach the model in three ways: attached by you (paperclip, drag and drop, or a pasted screenshot in the web UI; `/attach` in the TUI; `--attach` with `-p`), or looked at by the model itself with the **`view_image`** tool, which opens a PNG, JPEG, GIF or WebP file in the workspace. `read_file` on an image points the model to `view_image`.
+Pictures reach the model in two ways: attached by you (paperclip, drag and drop, or a pasted screenshot in the web UI; `/attach` in the TUI; `--attach` with `-p`), or opened by the model itself with the **`view_image`** tool, which takes a PNG, JPEG, GIF, WebP or SVG file in the workspace. `read_file` on an image points the model to `view_image`. Small models sometimes call `view_image` with the name of a picture you attached, which isn't a workspace file. They're told it is already in your message instead of getting "file not found".
 
-- **Vision support is detected.** Ollama lists `vision` among a model's capabilities (e.g. `qwen2.5vl`, `gemma3`, `llava`). llama.cpp reports it when `llama-server` was started with a multimodal projector (`--mmproj`). For a model that can't read images, `view_image` is not offered, image chips turn amber, and a message with a picture gets a warning: the model receives only `[image: name — not shown: … can't read images]`. When the server doesn't say, images are sent.
-- **Only recent images are sent.** The pictures in your last 3 messages, and the `view_image` results since then, go with each request. Older ones are replaced by `[image: name — no longer shown]`, so they stop costing context. Attach the image again to bring it back.
-- **Storage:** each image is stored once, by a hash of its contents, in `~/.momo-harness/images/`. The message itself only holds a small `<image name=… ref=… width=… height=…/>` marker, so sessions stay small, and retry, edit and reloading a session keep their pictures. The conversation shows a thumbnail in the web UI and a `🖼 name (W×H)` line in the TUI.
-- **Size:** with `Pillow` installed, images over 1568 px on the longer edge are scaled down before they are stored. Without it, they are sent as they are; the model server scales them itself. Context use is estimated at roughly 256 to 1,600 tokens an image, depending on its size.
+**The model can show you pictures.** Whatever `view_image` opens also appears in the web UI's conversation, outside the collapsible tool group, with its name and size. Click it to open it full size. Ask "find the logo and show it to me", or have the model make a chart (an SVG with `write_file`, or a PNG from a script) and show it. A reloaded session shows the pictures again. The TUI shows a `🖼 name (W×H)` line.
+
+- **Vision support is detected.** Ollama lists `vision` among a model's capabilities (e.g. `qwen2.5vl`, `gemma3`, `llava`). llama.cpp reports it when `llama-server` was started with a multimodal projector (`--mmproj`). For a model that can't read images, image chips turn amber, a message with a picture gets a warning, and the model receives only `[image: name — not shown: … can't read images]`. It is still offered `view_image`, described as showing a picture to you, not to itself. When the server doesn't say, images are sent.
+- **SVG** is shown to you but never sent to the model as a picture: vision models take raster images only. The model reads an SVG's source with `read_file`. SVG files also preview as pictures in the **Workspace files** drawer (with a Plain toggle for the source). Scripts in an SVG never run: the page shows it as an image, and opened on its own it is served with a sandboxing Content-Security-Policy.
+- **Only recent images are sent.** The pictures in your last 3 to 5 messages, and the `view_image` results since then, go with each request. Older ones are replaced by `[image: name — no longer shown]`, so they stop costing context. The window moves every third message rather than every message: each move changes an early part of the prompt, which makes the server process (and encode the images of) everything after it again. Attach an image again to bring it back.
+- **Unreadable images are left out.** When the model server can't decode a picture (a damaged file, or a format it doesn't read), momo marks it, shows a warning, and sends the request again without it: `[image: name — the model server could not read it]`. Pictures the server already read are never blamed. When two new ones fail together and the server doesn't say which, both are left out. The list is kept while momo runs; after a restart, the first request finds such an image again the same way.
+- **Storage:** each image is stored once, by a hash of its contents, in `~/.momo-harness/images/`. The message itself only holds a small `<image name=… ref=… width=… height=…/>` marker, so sessions stay small, and retry, edit and reloading a session keep their pictures. The conversation shows a thumbnail in the web UI and a `🖼 name (W×H)` line in the TUI. Images no saved session uses any more are deleted at startup and after deleting sessions, once they are a day old.
+- **Size and format:** the web UI prepares pictures in the browser before uploading them: no edge over 1568 px, phone photos turned upright from their EXIF rotation, and WebP converted to PNG (llama.cpp can't decode WebP). With `Pillow` installed, the same happens on the machine running momo for `view_image`, `/attach` and `--attach`. Without it, those files are sent as they are. **`/image-prep off`** (or `--image-prep off`, or *Shrink and convert images* in the web UI's settings) turns all of this off and sends every picture exactly as it is, for example when fine detail in a large screenshot matters. It is saved, and on by default. Context use is estimated at roughly 256 to 1,600 tokens an image, depending on its size.
 
 ### Sessions
 
@@ -994,7 +999,7 @@ Each tool is one file in [`harness/tools/builtin/`](harness/tools/builtin/): its
 | `file_info` | File/directory metadata: exists, type, size, mtime, line count |
 | `find_files` | Find files using glob patterns (`*.py`, `src/**/*.ts`). Simple patterns are recursive automatically. |
 | `read_file` | Read a file, optionally a specific line range |
-| `view_image` | Look at a PNG, JPEG, GIF or WebP file in the workspace (only for a model that can read images; see [Images](#images)) |
+| `view_image` | Show a PNG, JPEG, GIF, WebP or SVG file from the workspace in the chat, and to a model that can read images (see [Images](#images)) |
 | `grep_file` | Regex search in a single file — returns matching lines |
 | `grep_files` | Recursive regex search across a directory — returns matching lines |
 | `grep_extract` | Extract only the matched text (or a capture group) from a single file |
@@ -1653,6 +1658,15 @@ source .venv/bin/activate
 python -m unittest discover tests
 ```
 
+Two live suites are skipped unless you switch them on. `tests/test_container_live.py` is described under momo-box. `tests/test_web_browser_live.py` drives the web UI in a headless Chromium and checks the image features: preparation in the browser (scaling, EXIF rotation, WebP to PNG, and `/image-prep off`), paste and drop, thumbnails, the file drawer's previews, pictures shown by `view_image`, and console errors. It needs Playwright and a model server; the two checks that ask the model something are skipped when the model can't read images:
+
+```bash
+pip install playwright && python -m playwright install chromium
+MOMO_BROWSER_LIVE=1 MOMO_BROWSER_HOST=http://127.0.0.1:8080 python -m pytest tests/test_web_browser_live.py -q
+```
+
+`MOMO_BROWSER_PROVIDER=ollama` switches the backend, and `MOMO_BROWSER_MODEL` picks the model. `MOMO_BROWSER_SHOTS=<dir>` keeps a screenshot of each test. It starts its own momo on a free port with a temporary home folder and workspace, so your sessions and settings are untouched.
+
 ## Evals
 
 `tests/` checks that the tools work. `evals/` checks whether the model actually
@@ -1955,6 +1969,7 @@ Type any command in the input bar:
 | `/sessions` | List up to 20 recent sessions with mode and model |
 | `/session` | Show the current session file path |
 | `/session <name>` | Load a saved session by exact name or partial prefix (e.g. `2026-06-22` matches the first session from that date) |
+| `/image-prep [on\|off]` | Shrink (1568 px), turn upright and convert (WebP to PNG) images before they are sent (default on, saved; `--image-prep`). See [Images](#images) |
 | `/attach [<path>\|clear]` | Queue a text, PDF or image file for your next message; no path lists the queue (see [Attaching files](#attaching-files)) |
 | `/export` | Export the conversation to a Markdown file in the working directory (filename: `conversation-<timestamp>.md`) |
 | `/export <filename>` | Export to a specific filename |
